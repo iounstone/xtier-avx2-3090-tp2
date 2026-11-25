@@ -32,10 +32,11 @@ for line in open(A.log, errors='ignore'):
     m = re.search(r'xtier:(?: inkling2)? layer (\d+): \d+ (?:\w+ )?experts', line)
     if m:
         order.append(int(m.group(1)))
-model_layers = {}
-for i, l in enumerate(order):
-    if l not in model_layers.values():
-        model_layers[i] = l
+uniq = []
+for l in order:
+    if l not in uniq:
+        uniq.append(l)
+model_layers = {i: l for i, l in enumerate(uniq)}
 print(f'{len(order)} XTier layers in the log, {len(model_layers)} model layers', file=sys.stderr)
 
 HEAD = struct.Struct('<QIIIHBBhBBI')
