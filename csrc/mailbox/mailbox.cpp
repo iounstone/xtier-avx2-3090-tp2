@@ -43,12 +43,17 @@ std::FILE *trace_file() {
         if(!p||!*p)return nullptr;
         std::FILE *t=std::fopen(p,"ab");
         if(!t){std::fprintf(stderr,"[xtier] route trace %s: cannot open\n",p);return nullptr;}
-        std::setvbuf(t,nullptr,_IOFBF,1<<22);
+        // One record per layer call, and TP0/TP1 both append to this file. Keep the
+        // stream unbuffered: a 4 MiB buffer flush splits a record in half and the
+        // other rank's bytes land inside it (unparseable trace).
+        std::setvbuf(t,nullptr,_IONBF,0);
         std::fprintf(stderr,"[xtier] route trace -> %s\n",p);
         return t;
     }();
     return f;
 }
+// Scratch for the single-fwrite trace record below (dispatcher thread only).
+std::vector<char> trace_rec;
 std::atomic<int> bridge_count{0};
 void check(cudaError_t rc){if(rc!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(rc));}
 void driver(CUresult rc) {
@@ -271,17 +276,40 @@ public:
         return seq;
     }
     // After the GPU acknowledged the evictions (next decode window): upload, then mark each command landed.
+    // XTIER_UPLOAD_LAYER0_LAST (default off, experiment): layer 0's batch is by far the
+    // largest (73.6 MB / step in the kineto trace). Queuing it last lets the small
+    // layer 1..N uploads complete first, so layer 0 no longer sits behind its own
+    // 51 MB at the head of the copy stream (predicted 2-2.9 ms / 8-10%).
+    // Pure copy-stream ordering: no table, no residency, no arithmetic change.
     void copy_after_applied(const std::vector<Copy> &todo) {
+        static const bool layer0_last=[]{
+            const char *v=std::getenv("XTIER_UPLOAD_LAYER0_LAST");
+            return v && !(v[0]=='0' && v[1]=='\0');
+        }();
         if(todo.empty())return;
         const uint32_t last=todo.back().seq;
         while(int32_t(__atomic_load_n(applied(),__ATOMIC_ACQUIRE)-last)<0) {
             if(quit)return;
             std::this_thread::sleep_for(std::chrono::microseconds(200));
         }
-        for(auto &c:todo) {
-            upload(*c.L,c.ram,c.slot,c.L->arena,copy);
-            driver(cuStreamWriteValue32(reinterpret_cast<CUstream>(copy),dev_seqs+32*4,c.seq,0));
+        std::vector<const Copy*> order;order.reserve(todo.size());
+        if(layer0_last) {
+            for(const auto &c:todo)if(c.L->layer!=0)order.push_back(&c);
+            for(const auto &c:todo)if(c.L->layer==0)order.push_back(&c);
+        } else {
+            for(const auto &c:todo)order.push_back(&c);
         }
+        // `landed` is a monotonically increasing sequence watermark; reordering the
+        // uploads must never write it backwards. Skip regressions, then flush the max.
+        uint32_t written=0;
+        for(const Copy *c:order) {
+            upload(*c->L,c->ram,c->slot,c->L->arena,copy);
+            if(!layer0_last||c->seq>written) {
+                driver(cuStreamWriteValue32(reinterpret_cast<CUstream>(copy),dev_seqs+32*4,c->seq,0));
+                written=c->seq;
+            }
+        }
+        if(written<last)driver(cuStreamWriteValue32(reinterpret_cast<CUstream>(copy),dev_seqs+32*4,last,0));
     }
     void round() {
         struct Swap {float gain;int layer,in,slot;};
@@ -628,7 +656,13 @@ void CUDART_CB execute(void *p) noexcept {
         TraceHead h{uint64_t(real.tv_sec)*1000000000ull+uint64_t(real.tv_nsec),uint32_t(wall*1e3),
                     uint32_t(phases[0]*1e3),uint32_t(phases[1]*1e3),uint16_t(b->index),uint8_t(m),uint8_t(k),
                     int16_t(rc),uint8_t(active),0,seq++};
-        std::fwrite(&h,sizeof h,1,f);std::fwrite(pool?s->orig:s->ids,4,size_t(m)*k,f);
+        // header + routes in ONE write: two fwrite calls let the other rank's
+        // record land between them.
+        const size_t nb=size_t(m)*k*4, whole=sizeof h+nb;
+        trace_rec.resize(whole);
+        std::memcpy(trace_rec.data(),&h,sizeof h);
+        std::memcpy(trace_rec.data()+sizeof h,pool?s->orig:s->ids,nb);
+        std::fwrite(trace_rec.data(),1,whole,f);
     }
 }
 
