@@ -9,6 +9,7 @@
 // without AVX512). CMake builds this file once per ISA (XTIER_IMPL_PREFIX set, one library each)
 // and src/dispatch.cpp loads one at run time; a plain single build keeps the xtier_* names.
 #include <immintrin.h>
+#include "w4a8_kernels.h"
 #include <pthread.h>
 #include <sched.h>
 #include <linux/futex.h>
@@ -459,6 +460,20 @@ Bytes alloc(size_t n,int node) {
 #endif
     return memory; // Pages are committed by their owning workers during initialization.
 }
+// Quantised activations for the MT (multi-token) W4A8 kernels, one per worker thread.
+// A group's Gate activations are the same for every row chunk a lane claims, and so are its
+// Down activations once phase 1 is done, so the int8 conversion (1.7 us per 5120 values) runs
+// once per (forward, group, stage) instead of once per chunk. The key carries the engine
+// instance and the forward counter because the storage is a file-scope thread_local shared by
+// every Plan on this thread.
+struct QuantCache {
+    const void *engine = nullptr;
+    unsigned long seq = 0;
+    int group = -1, t0 = -1, mt = -1, stage = 0;
+    std::array<w4a8::Acts, MAX_M> acts;
+};
+static thread_local QuantCache g_quant_cache;
+
 struct Shard {Bytes gate,up,down,sg,su,sd;};
 // row: first intermediate row of this group (prefix sum of counts; compact layout); slot: the RAM slot of the expert's weights.
 struct Group {int expert=0,slot=0,count=0,row=0;int token[MAX_M]{};float route[MAX_M]{};};
@@ -756,6 +771,11 @@ template<int FMT> class Plan: public PlanBase {
     // BF16 dot products (FP32 accumulation). Still finer than the FP8 activations of the
     // DeepSeek V4 reference; off by default (Qwen3.8 keeps the FP32 path bit for bit).
     bool down_bf16=false;
+    unsigned long call_seq=0;         // bumped per forward; keys the quantised-activation cache
+    bool w4a8=false;                  // XTIER_W4A8=1: int8-activation Gate/Down kernels, decode only
+    int w4a8_mt=0;                    // XTIER_W4A8_MT: 0 none (default: M=1 only), 1 M<=3, 2 M<=6
+    bool down_e=false;                  // XTIER_DOWN_E=1: M=1 Down uses the vpmaddubsw int online-unpack kernel
+    bool gate_st=true;                // XTIER_GATE_SINGLE_PASS=0: restore the 4+(M-4) split
     // XTIER_DYNAMIC=1|2 (decode, m<=DECODE_M): workers of a node claim Gate/Down row chunks
     // from a node-local counter instead of a fixed equal share. Workers sharing a core
     // (SMT) or a busier node no longer hold the whole phase: measured 11-31% idle at the
@@ -993,10 +1013,221 @@ template<int FMT> class Plan: public PlanBase {
             }
         }
     }
+template<int HC,int IC> void gate_core_w4a8(int node,int g,int begin,int end) {
+        const int H=HC?HC:hidden,I=IC?IC:inter,IN=I/nodes;
+        float *__restrict const out_mid=mid;const float limit=swiglu_limit;const bool round=down_bf16;
+        const float alpha=swiglu_alpha,beta=swiglu_beta;const bool oai=alpha!=1.f||beta!=0.f;
+        const float scale_gate=globals13[2*group_expert(g)],scale_up=globals13[2*group_expert(g)+1];
+        const auto &s=shards[node];const auto &group=groups[g];const size_t slot=size_t(group.slot);
+        const uint16_t *x1=input+size_t(group.token[0])*H;
+        static thread_local w4a8::Acts ax;static thread_local std::vector<float> og,ou;
+        ax.build_bf16<(FMT==1)>(x1,H);
+        const int n=end-begin;og.resize(size_t(n));ou.resize(size_t(n));
+        const size_t base=slot*size_t(IN)+size_t(begin);
+        const w4a8::Mat G{s.gate.get()+base*(H/2),s.sg.get()+base*(H>>scale_shift),size_t(H/2),size_t(H>>scale_shift)};
+        const w4a8::Mat U{s.up.get()+base*(H/2),s.su.get()+base*(H>>scale_shift),size_t(H/2),size_t(H>>scale_shift)};
+        w4a8::gate<(FMT==1)>(G,U,n,H,ax,og.data(),ou.data());
+        for(int r=0;r<n;r++) {
+            float gate=og[r]*scale_gate,up=ou[r]*scale_up;
+            if(limit>0.f) {
+                up=std::min(std::max(up,-limit),limit);
+                gate=std::min(gate,limit);
+            }
+            float value=oai?(gate/(1.f+std::exp(-alpha*gate)))*(up+beta):(gate/(1.f+std::exp(-gate)))*up;
+            out_mid[size_t(group.row)*I+size_t(node)*IN+size_t(begin+r)]=round?round_bf16(value):value;
+        }
+    }
+
+// XTIER_DOWN_E=1 (AVX2, M=1 decode Down): act -> u8 (x/d + 127, d = amax/127 per 32-block),
+// weight nibbles -> s8 v2 = 2*fp4val ONLINE (2 unpacks + 1 vpshufb), dot via vpmaddubsw.
+// vs the bf16 LUT down_core: 2.8x faster microbench on live shapes; act requant error <= 0.39%
+// per block (same class as XTIER_W4A8's own int8 acts). act cached per call by row pointer.
+// au[] is written only through _mm_storel_epi64 (8B): the row tail cannot fault past mid[].
+template<int N,int NB> struct EActs {
+    alignas(32) uint8_t au[N];
+    float db2[NB];                      // d = amax/127 (f is full dot(au-127,v2))
+    static_assert(N%32==0&&NB==N/32&&NB%2==0,"E kernel shapes");
+    void build(const float *x) {
+        for(int b=0;b<NB;b++) {
+            const float *xb=x+b*32;float amax=0.f;
+            for(int j=0;j<32;j++){float v=xb[j];v=v<0.f?-v:v;if(v>amax)amax=v;}
+            float d=amax*(1.f/127.f), inv=amax>0.f?127.f/amax:0.f;
+            db2[b]=d;
+            __m256 vinv=_mm256_set1_ps(inv),c127=_mm256_set1_ps(127.f),
+                   c0=_mm256_setzero_ps(),c254=_mm256_set1_ps(254.f);
+            uint8_t *o=au+b*32;
+            for(int q=0;q<4;q++) {
+                __m256 t=_mm256_add_ps(_mm256_mul_ps(_mm256_loadu_ps(xb+q*8),vinv),c127);
+                t=_mm256_min_ps(_mm256_max_ps(t,c0),c254);
+                __m256i v=_mm256_cvtps_epi32(t);
+                __m128i p16=_mm_packus_epi32(_mm256_castsi256_si128(v),_mm256_extracti128_si256(v,1));
+                _mm_storel_epi64((__m128i*)(o+q*8),_mm_packus_epi16(p16,p16));
+            }   // au in NATURAL order: the engine unpack32 pairs lane m of w[k] with act elements 8k+m   // au in NATURAL order: the engine unpack32 pairs lane m of w[k] with act elements 8k+m
+        }
+    }
+};
+template<int HC,int IC> void down_core_e(int node,int g,int begin,int end,float *__restrict out,int t0) {
+        const int H=HC?HC:hidden,I=IC?IC:inter,HN=H/nodes;
+        const auto &s=shards[node];const auto &group=groups[g];const size_t slot=size_t(group.slot);
+        const float scale=globals2[group.expert];
+        static thread_local EActs<2304,72> ax;
+        static thread_local const float *asrc=nullptr;static thread_local unsigned aseq=~0u;
+        const float *src=mid+size_t(group.row+t0)*I;
+        if(aseq!=call_seq||asrc!=src){ax.build(src);asrc=src;aseq=call_seq;}
+        const int n=end-begin;
+        const size_t base=slot*size_t(HN)+size_t(begin);
+        const uint8_t *W=s.down.get()+base*(I/2);
+        const uint8_t *SC=s.sd.get()+base*(I>>scale_shift);
+        const int token=group.token[t0];const float route=group.route[t0];
+        float *dst=out+size_t(token)*H+size_t(node)*HN+size_t(begin);
+        for(int r=0;r<n;r++)
+            dst[r]+=w4a8::gemv(W+r*(I/2),SC+r*(I>>scale_shift),ax.au,I,ax.db2)*scale*route;
+    }
+
+template<int HC,int IC> void down_core_w4a8(int node,int g,int begin,int end,float *__restrict out,int t0) {
+        const int H=HC?HC:hidden,I=IC?IC:inter,HN=H/nodes;
+        const auto &s=shards[node];const auto &group=groups[g];const size_t slot=size_t(group.slot);
+        const float scale=globals2[group.expert];
+        const float route=group.route[t0];const int token=group.token[t0];
+        static thread_local w4a8::Acts ax;static thread_local std::vector<float> o;
+        ax.build_f32<(FMT==1)>(mid+size_t(group.row+t0)*I,I);
+        const int n=end-begin;o.resize(size_t(n));
+        const size_t base=slot*size_t(HN)+size_t(begin);
+        const w4a8::Mat D{s.down.get()+base*(I/2),s.sd.get()+base*(I>>scale_shift),size_t(I/2),size_t(I>>scale_shift)};
+        w4a8::down<(FMT==1)>(D,n,I,ax,o.data());
+        for(int r=0;r<n;r++) out[size_t(token)*H+size_t(node)*HN+size_t(begin+r)]+=o[r]*scale*route;
+    }
+
+template<int MT> const w4a8::Acts *quantised_act(int g,int t0,int stage) {
+        auto &c=g_quant_cache;
+        if(c.engine!=this||c.seq!=call_seq||c.group!=g||c.t0!=t0||c.mt!=MT||c.stage!=stage) {
+            for(int t=0;t<MT;t++) {
+                if(stage==1)c.acts[t].build_bf16<(FMT==1)>(input+size_t(groups[g].token[t0+t])*hidden,hidden);
+                else c.acts[t].build_f32<(FMT==1)>(mid+size_t(groups[g].row+t0+t)*inter,inter);
+            }
+            c.engine=this;c.seq=call_seq;c.group=g;c.t0=t0;c.mt=MT;c.stage=stage;
+        }
+        return c.acts.data();
+    }
+
+
+
+template<int MT,int HC,int IC> void gate_core_w4a8_mt(int node,int g,int begin,int end,int t0) {
+        const int H=HC?HC:hidden,I=IC?IC:inter,IN=I/nodes;
+        float *__restrict const out_mid=mid;const float limit=swiglu_limit;const bool round=down_bf16;
+        const float alpha=swiglu_alpha,beta=swiglu_beta;const bool oai=alpha!=1.f||beta!=0.f;
+        const float scale_gate=globals13[2*group_expert(g)],scale_up=globals13[2*group_expert(g)+1];
+        const auto &s=shards[node];const auto &group=groups[g];const size_t slot=size_t(group.slot);
+        const w4a8::Acts *ax=quantised_act<MT>(g,t0,1);
+        const int n=end-begin;
+        static thread_local std::vector<float> og,ou;
+        og.resize(size_t(MT)*size_t(n));ou.resize(size_t(MT)*size_t(n));
+        const size_t base=slot*size_t(IN)+size_t(begin);
+        const w4a8::Mat G{s.gate.get()+base*(H/2),s.sg.get()+base*(H>>scale_shift),size_t(H/2),size_t(H>>scale_shift)};
+        const w4a8::Mat U{s.up.get()+base*(H/2),s.su.get()+base*(H>>scale_shift),size_t(H/2),size_t(H>>scale_shift)};
+        w4a8::gate_mt<(FMT==1),MT>(G,U,n,H,ax,og.data(),ou.data());
+        for(int t=0;t<MT;t++) {
+            const float *gp=og.data()+size_t(t)*size_t(n),*up_in=ou.data()+size_t(t)*size_t(n);
+            float *dst=out_mid+(size_t(group.row)+t0+t)*I+size_t(node)*IN+size_t(begin);
+            for(int r=0;r<n;r++) {
+                float gate=gp[r]*scale_gate,up=up_in[r]*scale_up;
+                if(limit>0.f) {
+                    up=std::min(std::max(up,-limit),limit);
+                    gate=std::min(gate,limit);
+                }
+                float value=oai?(gate/(1.f+std::exp(-alpha*gate)))*(up+beta):(gate/(1.f+std::exp(-gate)))*up;
+                dst[r]=round?round_bf16(value):value;
+            }
+        }
+    }
+
+template<int MT,int HC,int IC> void down_core_w4a8_mt(int node,int g,int begin,int end,float *__restrict out,int t0) {
+        const int H=HC?HC:hidden,I=IC?IC:inter,HN=H/nodes;
+        const auto &s=shards[node];const auto &group=groups[g];const size_t slot=size_t(group.slot);
+        const float scale=globals2[group.expert];
+        const w4a8::Acts *ax=quantised_act<MT>(g,t0,2);
+        const int n=end-begin;
+        static thread_local std::vector<float> o;
+        o.resize(size_t(MT)*size_t(n));
+        const size_t base=slot*size_t(HN)+size_t(begin);
+        const w4a8::Mat D{s.down.get()+base*(I/2),s.sd.get()+base*(I>>scale_shift),size_t(I/2),size_t(I>>scale_shift)};
+        w4a8::down_mt<(FMT==1),MT>(D,n,I,ax,o.data());
+        for(int t=0;t<MT;t++) {
+            const float route=group.route[t0+t];const int token=group.token[t0+t];
+            const float *op=o.data()+size_t(t)*size_t(n);
+            float *dst=out+size_t(token)*H+size_t(node)*HN+size_t(begin);
+            for(int r=0;r<n;r++) dst[r]+=op[r]*scale*route;
+        }
+    }
+
+template<int MT,int HC,int IC> void gate_core_st(int node,int g,int begin,int end,int t0) {
+        static_assert(MT>4&&MT<=6,"single-pass Gate covers 5..6; 7..8 overrun the YMM file");
+        const int H=HC?HC:hidden,I=IC?IC:inter,IN=I/nodes;
+        float *__restrict const out_mid=mid;const float limit=swiglu_limit;const bool round=down_bf16;
+        const float alpha=swiglu_alpha,beta=swiglu_beta;const bool oai=alpha!=1.f||beta!=0.f;
+        const float scale_gate=globals13[2*group_expert(g)],scale_up=globals13[2*group_expert(g)+1];
+        const auto &s=shards[node];const auto &group=groups[g];const size_t slot=size_t(group.slot);
+        static thread_local std::vector<float> buffer;
+        if(buffer.size()<size_t(MT)*H)buffer.resize(size_t(MT)*H);
+        for(int t=0;t<MT;t++) {
+            const uint16_t *src=input+size_t(group.token[t0+t])*H;float *dst=buffer.data()+size_t(t)*H;
+            for(int c=0;c<H;c+=16){__m256 lo,hi;bf16x16(src+c,lo,hi);_mm256_storeu_ps(dst+c,lo);_mm256_storeu_ps(dst+c+8,hi);}
+        }
+        const float *xf=buffer.data();
+        float gv[MT],uv[MT];
+        for(int r=begin;r<end;r++) {
+            const size_t base=slot*size_t(IN)+size_t(r);
+            const uint8_t *gw=s.gate.get()+base*(H/2),*gs=s.sg.get()+base*(H>>scale_shift);
+            const uint8_t *uw=s.up.get()+base*(H/2),*us=s.su.get()+base*(H>>scale_shift);
+            {
+                __m256 a[MT];for(int t=0;t<MT;t++)a[t]=_mm256_setzero_ps();
+                for(int c=0;c<H;c+=32) {
+                    __m256 w[4];unpack32(gw+c/2,gs+(c>>scale_shift),w);
+                    for(int t=0;t<MT;t++) {
+                        const float *xt=xf+size_t(t)*H+c;
+                        a[t]=_mm256_fmadd_ps(w[0],_mm256_loadu_ps(xt),a[t]);
+                        a[t]=_mm256_fmadd_ps(w[1],_mm256_loadu_ps(xt+8),a[t]);
+                        a[t]=_mm256_fmadd_ps(w[2],_mm256_loadu_ps(xt+16),a[t]);
+                        a[t]=_mm256_fmadd_ps(w[3],_mm256_loadu_ps(xt+24),a[t]);
+                    }
+                }
+                for(int t=0;t<MT;t++)gv[t]=hsum(a[t]);
+            }
+            {
+                __m256 a[MT];for(int t=0;t<MT;t++)a[t]=_mm256_setzero_ps();
+                for(int c=0;c<H;c+=32) {
+                    __m256 w[4];unpack32(uw+c/2,us+(c>>scale_shift),w);
+                    for(int t=0;t<MT;t++) {
+                        const float *xt=xf+size_t(t)*H+c;
+                        a[t]=_mm256_fmadd_ps(w[0],_mm256_loadu_ps(xt),a[t]);
+                        a[t]=_mm256_fmadd_ps(w[1],_mm256_loadu_ps(xt+8),a[t]);
+                        a[t]=_mm256_fmadd_ps(w[2],_mm256_loadu_ps(xt+16),a[t]);
+                        a[t]=_mm256_fmadd_ps(w[3],_mm256_loadu_ps(xt+24),a[t]);
+                    }
+                }
+                for(int t=0;t<MT;t++)uv[t]=hsum(a[t]);
+            }
+            for(int t=0;t<MT;t++) {
+                float gate=gv[t]*scale_gate,up=uv[t]*scale_up;
+                if(limit>0.f) {
+                    up=std::min(std::max(up,-limit),limit);
+                    gate=std::min(gate,limit);
+                }
+                float value=oai?(gate/(1.f+std::exp(-alpha*gate)))*(up+beta):(gate/(1.f+std::exp(-gate)))*up;
+                out_mid[(size_t(group.row)+t0+t)*I+node*IN+r]=round?round_bf16(value):value;
+            }
+        }
+    }
+
     template<int M,int HC,int IC> void gate_rows(int node,int g,int begin,int end) {
-        if constexpr(M==1)gate_core<2,1,2,HC,IC>(node,g,begin,end,0);
-        else if constexpr(M<=4)gate_core<1,M,1,HC,IC>(node,g,begin,end,0);
+        if constexpr(M==1){if(w4a8&&!down_e){gate_core_w4a8<HC,IC>(node,g,begin,end);return;}gate_core<2,1,2,HC,IC>(node,g,begin,end,0);}
+        else {
+        if constexpr(M<=6)if(w4a8&&w4a8_mt>0&&M<=(w4a8_mt==1?3:6)){gate_core_w4a8_mt<M,HC,IC>(node,g,begin,end,0);return;}
+        if constexpr(M<=4)gate_core<1,M,1,HC,IC>(node,g,begin,end,0);
+        else if constexpr(M<=6){if(gate_st)gate_core_st<M,HC,IC>(node,g,begin,end,0);
+                                 else {gate_core<1,4,1,HC,IC>(node,g,begin,end,0);gate_core<1,M-4,1,HC,IC>(node,g,begin,end,4);}}
         else {gate_core<1,4,1,HC,IC>(node,g,begin,end,0);gate_core<1,M-4,1,HC,IC>(node,g,begin,end,4);}
+        }
     }
     template<int R,int MT,int S,int HC,int IC> void down_core(int node,int g,int begin,int end,float *__restrict out,int t0) {
         const int H=HC?HC:hidden,I=IC?IC:inter,HN=H/nodes;
@@ -1027,10 +1258,14 @@ template<int FMT> class Plan: public PlanBase {
     // Rows per iteration divide the four-row split boundaries, as in the AVX512 kernel.
     template<int M,int HC,int IC> void down_rows(int node,int g,int begin,int end,float *destination=nullptr) {
         float *out=destination?destination:output;
-        if constexpr(M==1)down_core<4,1,2,HC,IC>(node,g,begin,end,out,0);
-        else if constexpr(M<=3)down_core<4,M,1,HC,IC>(node,g,begin,end,out,0);
+        if constexpr(M==1){if(down_e&&FMT==1){down_core_e<HC,IC>(node,g,begin,end,out,0);return;}
+            if(w4a8){down_core_w4a8<HC,IC>(node,g,begin,end,out,0);return;}down_core<4,1,2,HC,IC>(node,g,begin,end,out,0);}
+        else {
+        if constexpr(M<=6)if(w4a8&&w4a8_mt>0&&M<=(w4a8_mt==1?3:6)){down_core_w4a8_mt<M,HC,IC>(node,g,begin,end,out,0);return;}
+        if constexpr(M<=3)down_core<4,M,1,HC,IC>(node,g,begin,end,out,0);
         else if constexpr(M==4)down_core<2,4,1,HC,IC>(node,g,begin,end,out,0);
         else down_core<1,M,1,HC,IC>(node,g,begin,end,out,0);
+        }
     }
 #endif
 
@@ -1273,6 +1508,17 @@ public:
         if(dynamic<0||dynamic>2)throw std::runtime_error("XTIER_DYNAMIC must be 0, 1 or 2");
         if(const char *v=std::getenv("XTIER_GATE_GRAIN"))gate_grain=std::stoi(v);
         if(const char *v=std::getenv("XTIER_DOWN_GRAIN"))down_grain=std::stoi(v);
+        if(const char *v=std::getenv("XTIER_W4A8"))w4a8=std::string(v)=="1";
+        if(const char *v=std::getenv("XTIER_W4A8_MT"))w4a8_mt=std::stoi(v);
+        if(w4a8_mt<0||w4a8_mt>2)throw std::runtime_error("XTIER_W4A8_MT must be 0, 1 or 2");
+        if(const char *v=std::getenv("XTIER_DOWN_E"))down_e=std::string(v)=="1";
+        if(down_e&&scale_format!=1){down_e=false;
+            std::fprintf(stderr,"[xtier] XTIER_DOWN_E needs MXFP4 scales (format 1), this plan is format %d: off\n",scale_format);}
+        if(down_e&&(inter!=2304||hidden!=2304)){down_e=false;
+            std::fprintf(stderr,"[xtier] XTIER_DOWN_E is sized for I=H=2304 (this plan I=%zu H=%zu): off\n",inter,hidden);}
+        if(w4a8&&scale_format!=1){w4a8=false;
+            std::fprintf(stderr,"[xtier] XTIER_W4A8 needs MXFP4 scales (format 1), this plan is format %d: off\n",scale_format);}
+        if(const char *v=std::getenv("XTIER_GATE_SINGLE_PASS"))gate_st=std::string(v)!="0";
         if(gate_grain<2||gate_grain%2||down_grain<4||down_grain%4)
             throw std::runtime_error("XTIER_GATE_GRAIN must be even, XTIER_DOWN_GRAIN a multiple of 4");
         // XTIER_TAIL_SKIP=K/N (keep/total, see tail_skip); unset, empty or 0: off
@@ -1367,7 +1613,7 @@ public:
     }
     // One pass over the routes (-1: skipped) into y.
     int compute(int tokens,int k,const uint16_t *x,const int32_t *ids,const float *rw,float *y) {
-        m=tokens;input=x;output=y;groups_n=0;
+        m=tokens;input=x;output=y;groups_n=0;++call_seq;
         std::array<int,MAX_EXPERTS> last_group;
         if(m>4)last_group.fill(-1);
         for(int t=0;t<m;t++)for(int q=0;q<k;q++) {
