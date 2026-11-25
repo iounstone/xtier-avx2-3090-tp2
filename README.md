@@ -151,6 +151,7 @@ SGLang M3.1 分支（PR #45925），64K 会话加速包对比官方代码 + 必�
 
 ## 版本更新
 
+- **2026-11-26（双 3090 AVX2 分支）**：0.1.9 的 CPU 侧加速包移植到 v0.1.10——新增 int8 激活 W4A8 内核族与多 token 版（`XTIER_W4A8_MT=0/1/2`，补齐 DSpark 下 2–4 token 调用走不到 int8 的缺口，general `40.80 → 43.26 tok/s`）、驻留表按每卡专家数分组、`cache/elastic` 三个热槽回不来的根因（CUDA graph 下 `after_decode` 失效、缓冲窗无时间衰减、无边界预测一刀切释放）、路由 trace 单次写与 `XTIER_UPLOAD_LAYER0_LAST`、`wo_a` E4M3 查表与 decode 分 K GEMV、SM86 marlin 映射。基线 42.80 / 55.53，本分支 43.26 / 54.59 tok/s。[报告](docs/reports/2026-11-26-ds41-avx2-w4a8-mt.md)
 - **2026-11-25**：**Prefill 100% 无损提速**——新增零补丁融合 `RelLogitsProj + ShearingBias` Triton 核（逐比特 `max_diff=0`，64K 省 645 ms 与 6.9 GiB 峰值显存）、显存感知 1-band `_reduce_band`（`B=512`）、`_mxfp8_reduce_runs` 活跃 run 归约、向量化 `_act_quant_fp8` + SM120 `stages=4` W8A8，以及精确 slab `cudaHostRegister` `_share_buffers` 与冷专家 `CPU_SHARE` 支持；Inkling-2 64K 冷 prefill `3,835 → 3,986 tok/s`（稳态块 ~4,250）、500K `1,593 → 1,627 tok/s`（`-6.6 s`），照抄 `0/4`（`c=1/2`）、PPL `2.7172`（ΔNLL `+0.00005`）零损。[报告](docs/reports/2026-11-25-inkling2-small.md)
 - **2026-11-25（v0.1.10）**：新增 **Inkling-2-Small（594B 多模态）** 零补丁加速包与启动台卡片（默认方案 A+：`cold=2%`、45 热槽、64K 单块 3,835 tok/s、NVFP4 KV 解锁 500K、两轮 agent 66.3 tok/s；`cold=off` 方案 B2 仅 `L47` 全驻），并打包合入 11-24 的 DeepSeek 无损 9K+ 优化。[报告](docs/reports/2026-11-25-inkling2-small.md)
 - **2026-11-24**：DeepSeek V4.1 与通用层新一轮 100% 无损提速（24-token 权重复用、43 层 FP8 `wo_a`、写回融合、SM120 Eager MXFP8 快分发），500K 冷 prefill 双破 9,000 tok/s，4 并发新写达 268 tok/s。

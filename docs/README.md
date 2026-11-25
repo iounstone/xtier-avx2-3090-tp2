@@ -126,6 +126,7 @@ English: [README](README.en.md) · [Quick start](quickstart.en.md)
 
 | 报告 | 内容 |
 |---|---|
+| [2026-11-26 双 RTX 3090 AVX2 分支跟进 v0.1.10](reports/2026-11-26-ds41-avx2-w4a8-mt.md) | int8 激活 W4A8 内核族与多 token 版（`XTIER_W4A8_MT`，general 40.80 → 43.26 tok/s）、驻留表按每卡专家数分组、弹性缓存三个让热槽回不来的根因、路由 trace 单次写、`wo_a` E4M3 查表与 decode 分 K GEMV、SM86 marlin 映射；DSpark 参数默认值 6/5 与生产 3/2 不符的运维结论 |
 | [2026-11-25 Inkling-2-Small 支持、极限压榨与解码/预填剖析（v0.1.10）](reports/2026-11-25-inkling2-small.md) | 594B 多模态模型零补丁支持、方案 A+/B2 压榨实测、GPU Chrome Trace 解码 CPU/GPU 等待剖析与 64K→500K Prefill 拆解与优化路线 |
 | [2026-11-22 跟进 SGLang 4ce4137（v0.1.8）](reports/2026-11-22-sglang-4ce4137.md) | 依赖变化（sglang-kernel 0.4.11、sgl-deep-gemm 0.2.9、sgl-fa3 0.1.0 等）；移除上游已原生合入的 DS 索引器与 EAGLE 热词表拒绝采样钩子（GLM decode 每步快约 1–1.5 ms）；通用层默认开启 CPU 多模态图像/视频解码与核数预算限流；三模型全量回归与 SM86 模拟通过 |
 | [2026-11-19 全双工零同步预填突破 9,000 tok/s、SM120 mHC 精确核与工具回传提速](reports/2026-11-19-lossless-9k-prefill.md) | 不改 48K 默认分块、100% 无损：通用层（`_run_fp4` 预重排纯 DMA 24 槽、零同步位图/直方图、单遍 `_reduce_band`、全双工 `CPU_SHARE`、`engine.cpp` 动态窃取、并行 BPE 分词、`elastic` 2048 边界）与 DeepSeek 加速包（PTX `mhc.post` 消除 +22.5 GiB 尖峰、24-bit `bf16x3` mHC、`>=512` 行 CUTLASS MXFP8 自调优、分组 BF16 `wo_a`、中间块 SWA 剪枝、640 阈值）；实测排除 `SLOT_TOKENS=24`；500K 冷 prefill 升至 8,930–9,085 tok/s（458K 达 9,180 tok/s）、工具回传 2.07 → 1.12 s |
