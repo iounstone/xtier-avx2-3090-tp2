@@ -61,7 +61,9 @@ RING = 4096            # command ring entries (csrc/mailbox POOL_RING)
 MAX_ROUTES = 144       # m*k per call (24 tokens at top-6, 18 at top-8, 14 at top-10: backend/method.py slot_width)
 MISS_CHUNK = 8192      # words (8 bytes) per program of _miss_copy
 BLOCK = 1024
-CONFIG = dict(gbn=32, dbn=64, bk=256, gw=4, gs=2, dw=4, ds=2)
+CONFIG = dict(gbn=32, dbn=64, bk=256, gw=4, gs=2, dw=4, ds=2,
+              gbn_g=32, gbk=256, gw_g=4,                  # XTIER_CACHE_GEMV gate/up (one launch)
+              dbn_g=32, dbk=128, dw_g=4)                  # XTIER_CACHE_GEMV down (one launch)
 
 
 def _tile_k(n):
@@ -75,7 +77,40 @@ def _tile_k(n):
 
 _shared = {}
 _glob = {}             # table [MAX_LAYERS, E], owner [MAX_LAYERS, E], state [2], ring / seqs addresses
+_globs = {}            # E -> that group: a drafter with another per-rank expert count keeps its own tables
 _between = [None]      # optional per-call GPU work run between _kernels and mailbox.signal(2)
+
+
+def _gemv_on():
+    """XTIER_CACHE_GEMV (default on): decode with one token uses the vector-reduction GEMV of _gu_fuse / _dn_fuse
+    instead of the BM x BN tl.dot of _gate_up / _down, which always runs a full 16-token MMA tile (15/16 wasted)."""
+    return os.environ.get('XTIER_CACHE_GEMV', '1') not in ('0', '', 'off', 'false')
+
+
+def _gemv_split(kt):
+    """XTIER_CACHE_GEMV_SPLIT (default 20): _gu_fuse shards its K loop over SPLIT programs per output tile, each
+    atomic-adding its partial gate/up into fp32 scratch; _gu_epi then applies the scales, clamp and SwiGLU and
+    zeroes the scratch for the next step. _gu_fuse's grid is (I/BN, nk) and every CTA walks the whole KT, so the
+    weights are pulled latency-bound; sharded, the same bytes come in far faster. Returns a divisor of kt, or 0.
+
+    Graph-replay microbench (H 5120, I 1152, top-6, 4 warps, x86 host, RTX 3090) -- us for gate/up + SwiGLU:
+        live routes:        6/6     4/6     3/6   <- 3/6 is production (hit 0.6)
+        _gu_fuse, gw_g=4:   96.3    86.0    86.0
+        split=20, gw_g=4:   78.8    52.2    42.0"""
+    try:
+        want = int(os.environ.get('XTIER_CACHE_GEMV_SPLIT', '20') or 0)
+    except ValueError:
+        return 0
+    if want < 2:
+        return 0
+    for cand in (want, 20, 10, 5, 4, 2):
+        if cand >= 2 and kt % cand == 0:
+            return cand
+    return 0
+
+
+_gemv_logged = []      # the XTIER_CACHE_GEMV banner prints once
+_warmed = {}           # (H, I, device) whose GEMV kernels have been compiled outside capture
 
 
 @triton.jit
@@ -480,6 +515,148 @@ def _unpack(SOUT, GOUT, OUT, N, B: tl.constexpr, SCALE=1.0, OUT_BF16: tl.constex
 
 
 @triton.jit
+def _gu_fuse(X, Q, S, SLOT_LIST, SLOT_EXP, QE, QR, SE, SR, G13, MID,
+             H: tl.constexpr, I: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
+             MX: tl.constexpr, MIDR: tl.constexpr, LIMIT, ALPHA: tl.constexpr, BETA: tl.constexpr,
+             GATE_CAP: tl.constexpr = 0.0, UP_CAP: tl.constexpr = 0.0):
+    """XTIER_CACHE_GEMV, gate/up of one route, m == 1: a vector-reduction GEMV instead of the 16 x BN tl.dot of
+    _gate_up, with the tail (global scales, clamp, SwiGLU) fused in. tl.dot always runs a full 16-token MMA tile, so a
+    single-token decode wastes 15/16 of it; this reads each weight exactly once and keeps the products in FP32. Rows
+    n and n + I (gate and up of the same column) are read in one loop iteration, so x is loaded once and the whole
+    chain is one launch per matrix instead of two."""
+    pn = tl.program_id(0)
+    p = tl.program_id(1)
+    slot = tl.load(SLOT_LIST + p)
+    if slot < 0:   # the CPU took this route (as in _gate_up): no slot, and _combine skips it
+        return
+    slot = slot.to(tl.int64)
+    n = pn * BN + tl.arange(0, BN)
+    KT: tl.constexpr = H // BK
+    ag = tl.zeros((BN,), dtype=tl.float32)
+    au = tl.zeros((BN,), dtype=tl.float32)
+    for t in range(KT):
+        k0 = t * BK
+        ke = k0 + 2 * tl.arange(0, BK // 2)
+        xe = tl.load(X + ke).to(tl.bfloat16 if MX else tl.float16).to(tl.float32)
+        xo = tl.load(X + ke + 1).to(tl.bfloat16 if MX else tl.float16).to(tl.float32)
+        gl, gh = _halves(Q, S, slot, n, k0, QE, QR, SE, SR, BN, BK, MX)
+        ag += tl.sum(gl.to(tl.float32) * xe[None, :], 1) + tl.sum(gh.to(tl.float32) * xo[None, :], 1)
+        ul, uh = _halves(Q, S, slot, n + I, k0, QE, QR, SE, SR, BN, BK, MX)
+        au += tl.sum(ul.to(tl.float32) * xe[None, :], 1) + tl.sum(uh.to(tl.float32) * xo[None, :], 1)
+    e = tl.load(SLOT_EXP + p).to(tl.int64)
+    gate = ag * tl.load(G13 + e * 2)
+    up = au * tl.load(G13 + e * 2 + 1)
+    if LIMIT > 0:
+        up = tl.minimum(tl.maximum(up, -LIMIT), LIMIT)
+        gate = tl.minimum(gate, LIMIT)
+    if GATE_CAP > 0.0 or UP_CAP > 0.0:   # Soft-capped SiTU (Inkling-2), as in _gate_up
+        sig = 1.0 / (1.0 + tl.exp(-gate))
+        gc = GATE_CAP * libdevice.tanh(gate / GATE_CAP) if GATE_CAP > 0.0 else gate
+        uc = UP_CAP * libdevice.tanh(up / UP_CAP) if UP_CAP > 0.0 else up
+        val = gc * sig * uc
+    elif ALPHA != 1.0 or BETA != 0.0:   # GPT-OSS SwiGLU (MiniMax M3)
+        val = gate / (1.0 + tl.exp(-ALPHA * gate)) * (up + BETA)
+    else:
+        val = gate / (1.0 + tl.exp(-gate)) * up
+    tl.store(MID + p * MIDR + n, val.to(tl.bfloat16))
+
+
+@triton.jit
+def _dn_fuse(MID, Q, S, SLOT_LIST, SLOT_EXP, QE, QR, SE, SR, G2, OUT,
+             H: tl.constexpr, I: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
+             MX: tl.constexpr, MIDR: tl.constexpr, OUTR: tl.constexpr):
+    """XTIER_CACHE_GEMV, down of one route, m == 1: as _gu_fuse, whole K per program and the down global scale in the
+    same launch, so the per-route part that _combine reads is finished when the kernel retires."""
+    pn = tl.program_id(0)
+    p = tl.program_id(1)
+    slot = tl.load(SLOT_LIST + p)
+    if slot < 0:   # the CPU took this route (as in _down): no slot, and _combine skips it
+        return
+    slot = slot.to(tl.int64)
+    n = pn * BN + tl.arange(0, BN)
+    KT: tl.constexpr = I // BK
+    acc = tl.zeros((BN,), dtype=tl.float32)
+    for t in range(KT):
+        k0 = t * BK
+        ke = k0 + 2 * tl.arange(0, BK // 2)
+        ae = tl.load(MID + p * MIDR + ke).to(tl.bfloat16 if MX else tl.float16).to(tl.float32)
+        ao = tl.load(MID + p * MIDR + ke + 1).to(tl.bfloat16 if MX else tl.float16).to(tl.float32)
+        wl, wh = _halves(Q, S, slot, n, k0, QE, QR, SE, SR, BN, BK, MX)
+        acc += tl.sum(wl.to(tl.float32) * ae[None, :], 1) + tl.sum(wh.to(tl.float32) * ao[None, :], 1)
+    e = tl.load(SLOT_EXP + p).to(tl.int64)
+    tl.store(OUT + p * OUTR + n, acc * tl.load(G2 + e))
+
+
+@triton.jit
+def _gu_sk(X, Q, S, SLOT_LIST, PART, QE, QR, SE, SR,
+           H: tl.constexpr, I: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
+           MX: tl.constexpr, PR: tl.constexpr, SP: tl.constexpr):
+    """XTIER_CACHE_GEMV_SPLIT, gate/up of one route, m == 1: _gu_fuse with its K loop sharded over SP programs.
+    Program (row tile, route, k shard) walks KT/SP of the K tiles and atomic-adds its partial gate and up rows into
+    PART[p, 0:I] / PART[p, I:2I] (fp32). SwiGLU is not linear, so it cannot be summed across shards: _gu_epi does the
+    tail (global scales, clamp, SwiGLU) in one extra launch. The reason this is faster is occupancy, not arithmetic:
+    every CTA of _gu_fuse walks the whole KT, so a resident expert's weights are pulled latency-bound."""
+    pn = tl.program_id(0)
+    p = tl.program_id(1)
+    sp = tl.program_id(2)
+    slot = tl.load(SLOT_LIST + p)
+    if slot < 0:   # the CPU took this route (as in _gu_fuse): no slot, and _combine skips it
+        return
+    slot = slot.to(tl.int64)
+    n = pn * BN + tl.arange(0, BN)
+    KT: tl.constexpr = H // BK
+    KS: tl.constexpr = KT // SP
+    ag = tl.zeros((BN,), dtype=tl.float32)
+    au = tl.zeros((BN,), dtype=tl.float32)
+    for t in range(sp * KS, (sp + 1) * KS):
+        k0 = t * BK
+        ke = k0 + 2 * tl.arange(0, BK // 2)
+        xe = tl.load(X + ke).to(tl.bfloat16 if MX else tl.float16).to(tl.float32)
+        xo = tl.load(X + ke + 1).to(tl.bfloat16 if MX else tl.float16).to(tl.float32)
+        gl, gh = _halves(Q, S, slot, n, k0, QE, QR, SE, SR, BN, BK, MX)
+        ag += tl.sum(gl.to(tl.float32) * xe[None, :], 1) + tl.sum(gh.to(tl.float32) * xo[None, :], 1)
+        ul, uh = _halves(Q, S, slot, n + I, k0, QE, QR, SE, SR, BN, BK, MX)
+        au += tl.sum(ul.to(tl.float32) * xe[None, :], 1) + tl.sum(uh.to(tl.float32) * xo[None, :], 1)
+    tl.atomic_add(PART + p * PR + n, ag)
+    tl.atomic_add(PART + p * PR + I + n, au)
+
+
+@triton.jit
+def _gu_epi(PART, SLOT_LIST, SLOT_EXP, G13, MID,
+            I: tl.constexpr, BN: tl.constexpr, PR: tl.constexpr, MIDR: tl.constexpr,
+            LIMIT, ALPHA: tl.constexpr, BETA: tl.constexpr,
+            GATE_CAP: tl.constexpr = 0.0, UP_CAP: tl.constexpr = 0.0):
+    """XTIER_CACHE_GEMV_SPLIT epilogue: the tail of _gu_fuse over the summed partials, then zero them so the next
+    step needs no memset. The zeroing is unconditional: a route that the CPU takes now may come back to the GPU
+    later, and it must not inherit this step's partials."""
+    pn = tl.program_id(0)
+    p = tl.program_id(1)
+    n = pn * BN + tl.arange(0, BN)
+    ag = tl.load(PART + p * PR + n)
+    au = tl.load(PART + p * PR + I + n)
+    tl.store(PART + p * PR + n, tl.zeros((BN,), dtype=tl.float32))
+    tl.store(PART + p * PR + I + n, tl.zeros((BN,), dtype=tl.float32))
+    if tl.load(SLOT_LIST + p) < 0:
+        return
+    e = tl.load(SLOT_EXP + p).to(tl.int64)
+    gate = ag * tl.load(G13 + e * 2)
+    up = au * tl.load(G13 + e * 2 + 1)
+    if LIMIT > 0:
+        up = tl.minimum(tl.maximum(up, -LIMIT), LIMIT)
+        gate = tl.minimum(gate, LIMIT)
+    if GATE_CAP > 0.0 or UP_CAP > 0.0:   # Soft-capped SiTU (Inkling-2), as in _gate_up
+        sig = 1.0 / (1.0 + tl.exp(-gate))
+        gc = GATE_CAP * libdevice.tanh(gate / GATE_CAP) if GATE_CAP > 0.0 else gate
+        uc = UP_CAP * libdevice.tanh(up / UP_CAP) if UP_CAP > 0.0 else up
+        val = gc * sig * uc
+    elif ALPHA != 1.0 or BETA != 0.0:   # GPT-OSS SwiGLU (MiniMax M3)
+        val = gate / (1.0 + tl.exp(-ALPHA * gate)) * (up + BETA)
+    else:
+        val = gate / (1.0 + tl.exp(-gate)) * up
+    tl.store(MID + p * MIDR + n, val.to(tl.bfloat16))
+
+
+@triton.jit
 def _miss_select(SIDS, RSLOT, MISS_E, MISS_R, NK, SHARE, CAP, NP: tl.constexpr, CP: tl.constexpr):
     """XTIER_DECODE_MISS_GPU, after _pack: the GPU takes round(SHARE x n) of the call's n missed experts (at most CAP;
     the most routed first, then the lowest id). Their routes get -1 for the CPU and ranks after the used slots' for
@@ -550,6 +727,12 @@ def _scratch(H, I, dev):
             sroute=torch.empty(MAX_ROUTES, dtype=torch.int32, device=dev),
             sorig=torch.empty(MAX_ROUTES, dtype=torch.int32, device=dev),
         )
+        if _gemv_on():
+            _shared[key].update(
+                # XTIER_CACHE_GEMV_SPLIT: gate/up partials of one route (fp32). Zeroed at the start and kept zero by
+                # _gu_epi after every step, so the split path needs no memset.
+                part2=torch.zeros((MAX_ROUTES, 2 * I), dtype=torch.float32, device=dev),
+            )
     return _shared[key]
 
 
@@ -618,6 +801,36 @@ def _miss_layer(pool):
                 pieces=torch.tensor([[x // 8 for x in p] for p in table], dtype=torch.int64, device=dev))
 
 
+def _group(E, dev, mailbox):
+    """The residency tables of one per-rank expert count: expert -> slot, slot -> expert, the publish state and the
+    mapped command ring. The target model and a speculative drafter whose TP size differs from the target's see
+    different expert counts per rank; sharing one table would let the wider side index past the row (what 0.1.9 did
+    silently). Each group gets its own ring because the ring comes from each engine's own mailbox."""
+    global _glob
+    g = _globs.get(E)
+    if g is not None:
+        return g
+    g = _globs[E] = dict(
+        table=torch.full((MAX_LAYERS, E), -1, dtype=torch.int32, device=dev),   # expert -> slot
+        owner=torch.zeros((MAX_LAYERS, E), dtype=torch.int32, device=dev),      # slot -> expert
+        state=torch.zeros(2, dtype=torch.int32, device=dev),                    # commands evicted / published
+        E=E, rows=_glob['rows'] if _glob else 0)   # layer ids are global: pool_attach keys its layers by them
+    ptr = (C.c_void_p * 2)()   # the mapped command ring must exist before decode graphs are captured
+    if mailbox.lib.xtier_mailbox_pool_ring(C.cast(ptr, C.c_void_p)) < 0:
+        raise RuntimeError(mailbox.error())
+    g['ring'], g['seqs'] = ptr[0], ptr[1]
+    first_seq = C.cast(ptr[1], C.POINTER(C.c_int32))[0]
+    if first_seq:   # test only
+        logger.warning('xtier cache: XTIER_DEBUG_SEQ_START: sequence numbers start at %d', first_seq)
+        g['state'].fill_(first_seq)
+    if not _glob:
+        _glob = g          # the first group is the target's: the module-level policy helpers act on it
+    else:
+        logger.info('xtier cache: separate residency group for %d experts per rank (drafter): its own tables and '
+                    'ring, no adaptive policy', E)
+    return g
+
+
 class Profile:
     """XTIER_CACHE_PROFILE: {"experts": E, "layer_ids": [model layer of each row], "layers": [[expert ids, most used
     first], ...]} (the LKQstrata profile format). A layer takes the row of its model layer id."""
@@ -660,7 +873,20 @@ class LayerPool:
             self.bk_i = min(self.bk_i, 128)
         if not self.bk_h or not self.bk_i or I % CONFIG['gbn'] or H % CONFIG['dbn']:
             raise ValueError(f'xtier cache: unsupported shape H={H} I={I}')
-        self.dbn = 128 if (H % 128 == 0 and H >= 256) else CONFIG['dbn']
+        # XTIER_DOWN_BN: _down's column tile. 0.1.10 defaults this to 128 on wide H, which halves the program count
+        # (H/128 instead of H/64) and costs occupancy on the 82-SM 3090; 64 is what 0.1.9 measured fastest there.
+        want = int(os.environ.get('XTIER_DOWN_BN', '0') or 0)
+        self.dbn = want if (want > 0 and H % want == 0) else (
+            128 if (H % 128 == 0 and H >= 256) else CONFIG['dbn'])
+        # XTIER_CACHE_GEMV: single-token GEMV path (see _gu_fuse); needs the tiles to divide the shapes, and the
+        # MXFP8 weight format has no vector kernel (falls back to _gate_up / _down).
+        self.gemv = (_gemv_on() and not self.mxfp8 and H % CONFIG['gbk'] == 0 and I % CONFIG['dbk'] == 0
+                     and I % CONFIG['gbn_g'] == 0 and H % CONFIG['dbn_g'] == 0)
+        self.gsplit = _gemv_split(H // CONFIG['gbk']) if self.gemv else 0   # XTIER_CACHE_GEMV_SPLIT, 0 = _gu_fuse
+        if self.gemv and not _gemv_logged:
+            _gemv_logged.append(1)
+            logger.info('xtier cache: decode GEMV on: gate/up BN %d BK %d split %d, down BN %d BK %d (H %d, I %d)',
+                        CONFIG['gbn_g'], CONFIG['gbk'], self.gsplit, CONFIG['dbn_g'], CONFIG['dbk'], H, I)
         dev = torch.device('cuda', torch.cuda.current_device())
         # same per-expert shapes as the prefill staging slots: w13, w2, s13, s2 (bytes, unchanged)
         from xtier.cache import elastic
@@ -676,30 +902,18 @@ class LayerPool:
         self.active = self.base
         if self.full:   # never swapped: a private table, filled in expert order (slot e = expert e)
             self.index = None
+            self.g = None
             self.table = torch.full((E,), -1, dtype=torch.int32, device=dev)
             self.owner = torch.zeros((E,), dtype=torch.int32, device=dev)
-        else:   # a row of the global tables; the row is also the layer id of the command ring (0 counts windows)
-            if not _glob:
-                _glob['table'] = torch.full((MAX_LAYERS, E), -1, dtype=torch.int32, device=dev)   # expert -> slot
-                _glob['owner'] = torch.zeros((MAX_LAYERS, E), dtype=torch.int32, device=dev)  # slot -> expert
-                _glob['state'] = torch.zeros(2, dtype=torch.int32, device=dev)   # commands evicted / published
-                _glob['E'], _glob['rows'] = E, 0
-                ptr = (C.c_void_p * 2)()   # the mapped command ring must exist before decode graphs are captured
-                if mailbox.lib.xtier_mailbox_pool_ring(C.cast(ptr, C.c_void_p)) < 0:
-                    raise RuntimeError(mailbox.error())
-                _glob['ring'], _glob['seqs'] = ptr[0], ptr[1]
-                first_seq = C.cast(ptr[1], C.POINTER(C.c_int32))[0]
-                if first_seq:   # test only
-                    logger.warning('xtier cache: XTIER_DEBUG_SEQ_START: sequence numbers start at %d', first_seq)
-                    _glob['state'].fill_(first_seq)
-            if _glob['E'] != E:
-                raise ValueError('xtier cache: every partly cached layer needs the same expert count')
-            self.index = _glob['rows']
+        else:   # a row of the shared tables; the row is also the layer id of the command ring (0 counts windows)
+            g = _group(E, dev, mailbox)
+            self.g = g
+            self.index = g['rows']
             if self.index >= MAX_LAYERS:
                 raise ValueError('xtier cache: too many layers')
-            _glob['rows'] += 1
-            self.table = _glob['table'][self.index]
-            self.owner = _glob['owner'][self.index]
+            g['rows'] += 1
+            self.table = g['table'][self.index]
+            self.owner = g['owner'][self.index]
         self.used = torch.empty(max(self.S, 1), dtype=torch.int32, device=dev)
         self.rank = torch.empty(max(self.S, 1), dtype=torch.int32, device=dev)
         self.resident = [-1] * self.S
@@ -711,6 +925,7 @@ class LayerPool:
         self._pool_on = False
         self.second = None   # XTIER_GPU2_SLOTS: cache/second.py
         self.tp_size = 1     # set by the MoE method
+        self._gemv_warm()    # before the decode graphs are captured, see _gemv_warm
         LayerPool.layers.append(self)
 
     def bytes(self):
@@ -742,6 +957,68 @@ class LayerPool:
         self.miss = _miss_layer(self)
         return len(experts)
 
+    def _gemv(self, m, k, x, routing, gout, g13, g2, out_bf16=False, scale=1.0):
+        """XTIER_CACHE_GEMV for one token: gate/up (with scales, clamp and SwiGLU) then down (with its scale), one
+        launch each into the scratch buffers, then _combine as usual."""
+        H, I, cfg, sc = self.H, self.I, CONFIG, self.scratch
+        nk = m * k
+        mx, g = self.prefill.mxfp4, (32 if self.prefill.mxfp4 else 16)
+        if self.gsplit:   # XTIER_CACHE_GEMV_SPLIT: the K loop sharded over self.gsplit programs, tail in _gu_epi
+            _gu_sk[(I // cfg['gbn_g'], nk, self.gsplit)](
+                Pointer(x, torch.bfloat16), self.arena[0], self.arena[2], sc['slot_list'], sc['part2'],
+                2 * I * (H // 2), H // 2, 2 * I * (H // g), H // g,
+                H=H, I=I, BN=cfg['gbn_g'], BK=cfg['gbk'], MX=mx, PR=2 * I, SP=self.gsplit,
+                num_warps=cfg['gw_g'], num_stages=3)
+            _gu_epi[(I // cfg['gbn_g'], nk)](
+                sc['part2'], sc['slot_list'], sc['slot_exp'], g13, sc['mid'],
+                I=I, BN=cfg['gbn_g'], PR=2 * I, MIDR=MAX_M * I, LIMIT=self.limit,
+                ALPHA=self.alpha, BETA=self.beta, GATE_CAP=self.situ_gate_cap, UP_CAP=self.situ_up_cap,
+                num_warps=4)
+        else:
+            _gu_fuse[(I // cfg['gbn_g'], nk)](
+                Pointer(x, torch.bfloat16), self.arena[0], self.arena[2], sc['slot_list'], sc['slot_exp'],
+                2 * I * (H // 2), H // 2, 2 * I * (H // g), H // g, g13, sc['mid'],
+                H=H, I=I, BN=cfg['gbn_g'], BK=cfg['gbk'], MX=mx, MIDR=MAX_M * I, LIMIT=self.limit,
+                ALPHA=self.alpha, BETA=self.beta, GATE_CAP=self.situ_gate_cap, UP_CAP=self.situ_up_cap,
+                num_warps=cfg['gw_g'], num_stages=3)
+        _dn_fuse[(H // cfg['dbn_g'], nk)](
+            sc['mid'], self.arena[1], self.arena[3], sc['slot_list'], sc['slot_exp'],
+            H * (I // 2), I // 2, H * (I // g), I // g, g2, sc['part'],
+            H=H, I=I, BN=cfg['dbn_g'], BK=cfg['dbk'], MX=mx, MIDR=MAX_M * I, OUTR=MAX_M * H,
+            num_warps=cfg['dw_g'], num_stages=3)
+        _combine[(m, triton.cdiv(H, 1024))](sc['part'], sc['rslot'], Pointer(routing, torch.float32),
+                                            gout, H, k, MAX_M, 1024, SCALE=float(scale),
+                                            OUT_BF16=out_bf16, HAS_SCALE=(scale != 1.0))
+
+    def _gemv_warm(self):
+        """Compile and launch the GEMV kernels once, outside any capture: a Triton module load inside a CUDA graph
+        capture raises an illegal memory access, and these kernels have no eager caller before the graphs are built."""
+        if not self.gemv:
+            return
+        key = (self.H, self.I, self.arena[0].device)
+        state = _warmed.get(key)
+        if state == 'ok':
+            return
+        if state == 'fail':
+            self.gemv = False
+            return
+        dev = self.arena[0].device
+        sc = self.scratch
+        x = torch.zeros(self.H, dtype=torch.bfloat16, device=dev)
+        routing = torch.zeros((1, 6), dtype=torch.float32, device=dev)   # one token, top-6: the production widths
+        g13, g2 = self.prefill._globals()
+        sc['slot_list'][:6].copy_(torch.tensor([0, -1, 1, -1, 2, -1], dtype=torch.int32, device=dev))
+        sc['slot_exp'].zero_()
+        try:
+            with torch.cuda.device(dev):   # Triton launches on the current device; pin it to the arena's card
+                self._gemv(1, 6, x.data_ptr(), routing.data_ptr(), sc['gout'], g13, g2)
+                torch.cuda.synchronize(dev)
+            _warmed[key] = 'ok'
+        except Exception as e:   # never block the load on a warm-up
+            _warmed[key] = 'fail'
+            self.gemv = False
+            logger.warning('xtier cache: decode GEMV warm-up failed (%s), staying on the tl.dot kernels', e)
+
     def _kernels(self, m, k, x, routing, gout, out_bf16=False, scale=1.0):
         """GPU part: gate/up and down over the used slots, per-token sum of the GPU routes into gout."""
         if self.globals is None:
@@ -750,6 +1027,9 @@ class LayerPool:
         H, I, cfg, dbn, sc = self.H, self.I, CONFIG, self.dbn, self.scratch
         nk = m * k
         xb = Pointer(x, torch.bfloat16)
+        if self.gemv and m == 1 and self.miss is None:   # XTIER_CACHE_GEMV: one token, vector GEMV + fused reduce
+            self._gemv(m, k, x, routing, gout, g13, g2, out_bf16=out_bf16, scale=scale)
+            return
         if m <= 16:
             _gate_up[(nk, I // cfg['gbn'])](xb, sc['slot_list'], sc['slot_exp'], self.arena[0], self.arena[2], g13,
                                             sc['mid'], m, H, I, self.limit, MAX_M, cfg['gbn'], self.bk_h,
@@ -808,11 +1088,12 @@ class LayerPool:
         S = max(self.S, 1)
         if torch.cuda.is_current_stream_capturing():
             _glob['captured'] = True   # the adaptive policy starts only after the decode graphs exist
-        if self.index == 0 and _glob.get('adapt'):
+        g = self.g
+        if self.index == 0 and g is not None and g.get('adapt'):
             # once per decode window (anywhere in the window is safe: a slot is overwritten only after this
             # kernel acknowledged its eviction): apply the posted swaps
-            _commit[(1,)](Pointer(_glob['ring'], torch.int32), Pointer(_glob['seqs'], torch.int32), _glob['state'],
-                          _glob['table'], _glob['owner'], self.E, RING, num_warps=4)
+            _commit[(1,)](Pointer(g['ring'], torch.int32), Pointer(g['seqs'], torch.int32), g['state'],
+                          g['table'], g['owner'], self.E, RING, num_warps=4)
         grid = (1,) if self.full else (triton.cdiv(m * H, BLOCK),)
         _pack[grid](
             Pointer(x, torch.int16), Pointer(ids, torch.int32), Pointer(routing, torch.int32),
@@ -887,7 +1168,7 @@ def record_prompt(pool, ids):
     DeepSeek V4's decoder replay the layers past 20 run on a prompt's last chunk only, so a long prompt hands over
     once, with every chunk's counts of the earlier layers."""
     p = _glob.get('prompt')
-    if p is None or pool.index is None:
+    if p is None or pool.index is None or pool.g is not _glob:
         return
     flat = ids.reshape(-1)
     n = flat.numel()
@@ -917,6 +1198,10 @@ def fill_all():
     for pool in todo:
         n += pool.fill(Profile.ranking(pool.layer_id, pool.E), stream)
     partial = [p for p in todo if not p.full]
+    other = [p for p in partial if p.g is not _glob]
+    if other:   # a drafter whose per-rank expert count differs: its own ring has no policy thread behind it
+        logger.info('xtier cache: %d layers in a separate residency group keep their initial residency', len(other))
+        partial = [p for p in partial if p.g is _glob]
     if partial and _glob.get('prepared'):
         logger.warning('xtier cache: %d partly cached layers added after the adaptive policy started keep their '
                        'initial residency', len(partial))
