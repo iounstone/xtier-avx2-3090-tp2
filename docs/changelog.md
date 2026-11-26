@@ -2,6 +2,100 @@
 
 按日期倒序，README 只列最近 5 条。
 
+- 2026-11-26（v0.1.12）：修复一些 bug。
+- 2026-11-26（v0.1.11）：新增**通用多盘 NVMe KV 二级卸载**（`csrc/kvstore/kvstore.cpp`、`xtier/kvstore/`，**默认关闭**，按需通过启动台 `100 GiB / 200 GiB` 或 `XTIER_KV_OFFLOAD=1` 开启），并打包合入 11-25 Prefill 100% 无损提速（`83bd45f`）与社区 PR #20（`6f13411`，弹性缓存 `release()` 排空防 SM89 TP=2 SIGBUS/SIGSEGV）。NVMe KV 核心：零 SGLang 源码补丁、零模型分支，挂载官方 HiCache `buffer_only` 动态存储后端 + `O_DIRECT` + `io_uring` 环形槽池（CLOCK 热点迁移、跨进程清空）；4× Samsung 9100 PRO（200 GiB）底层基准写 `28.19 GB/s` / 读 `40.28 GB/s` / 端到端 `35.79 GB/s`（`bounce=0`，`Dirty ≈ 0`，ASan/UBSan/TSan 0 错）；DS4.1 / GLM-5.3 / Hy4-Flash / Qwen3.8 四模型端到端挤出读回命中 `99.2–100%`、TTFT 提速 `9–32×`、照抄全 `0/8`；DS4.1 生产默认 `1M KV 池 + 100 GiB NVMe`（锁页缓冲仅 `5.20 GiB`）实测真实 `dsh` 客户端多会话 1.5M 挤出读回（370K `49.73s → 4.86s`，364,032 token 100% NVMe 读回，乒乓切回 B 同样命中）、原生图片 `read_image` + 同文本不同图防碰撞（两路 `99.6%` 命中零串味）与 `dsh` 自动压缩（压缩后 `98.2%` 读回）全程零报错（`puts=83,481 / hits=13,752 / misses=0`）。[报告](reports/2026-11-26-nvme-kv-offload.md)
+- 2026-11-25（v0.1.10）：新增 **Thinking Machines Inkling-2-Small（594B / 17B active，多模态）** 完整零补丁加速包与启动台卡片，并打包合入 11-24 的 DeepSeek V4.1 全链路无损 9K+ 优化。核心新增：CPU 引擎/信箱 MXFP8 + SiTU（4.0/25.0）支持、零内存全驻 GPU 层（`XTIER_CACHE_FULL` 无冷专家零 host 占用）、Prefill NVFP4 `4over6 MAE` + MXFP8 cuDNN、116 层 FP8/W8A8（`tl.int64` 大矩阵修复）、Global Attention 3 流切片投影（`-3.3 GiB` 显存）、Target 48 层 NVFP4 KV（`6.75 GiB`/512K）+ 远区无掩码解码核（500K `14.70 → 11.31 ms`）、Hook `_mix_norm` 绕过上游 Triton `int32` 溢出解锁 64K 单块 Prefill（`3,835 tok/s`）、零补丁 DSpark `OnlineAcceptanceEstimator` 在线截断（`0.20`）+ Recall、修复 `_copy_stream` DMA UAF 与 `cold.relink()` 预读链；启动台新增每模型 `guard_gib`，默认 **方案 A+**（`cold=2%`, 45 热槽, `12–15 GiB` 内存余量, `guard_gib=8`）及无冷专家 **方案 B2**（仅 `L47` 全驻 GPU, 48K 分块, 35 热槽）。13 段 PPL `ΔNLL +0.00423` / `KL 0.00938`、照抄 `0/8`、256K/500K 捞针 `5/5`、两轮 `agent_bench` `66.3 tok/s`（接受长度 `4.02`）。
+- 2026-11-24：DeepSeek V4.1 Flash 1017 与通用层新一轮 100% 无损提速（24-token `2x16` 权重复用、写回融合、43 层 FP8 `wo_a`、SM120 Eager MXFP8 快分发与非末块跳过 `L21..39` 尾循环）：`agent_bench` 冷 prefill 64K `5,969 / 7,967`、500K 双破九千 `9,038 / 9,023 tok/s`，4 路同时新写 `268 tok/s`（`51.0 ms/步`），双路 `195.8 tok/s`。
+- 2026-11-23（v0.1.9）：新增 **Hunyuan-4-Flash NVFP4** 完整零补丁加速包（1M 混合 SWA+DSA NVFP4 KV `7.95 GB`、FP8 IndexPool、Engram NVMe、零补丁原生 5 层 DFly2 投机解码与置信度截断 `0.20`）与三层快速发版验证工具 `tools/fast_verify.py`；合入社区 L20 SM89（#18）、SM86/89 软件 E4M3（#7）与 SM89 block-FP8 守卫（#19）。
+- 2026-11-22（v0.1.8）：跟进官方 SGLang main `4ce41378f9`（`084a5e9aae` 之后 672 个提交），并打包合入 11-19 的 **9,000+ 无损 prefill / 工具回传 1.1 s** 优化与 **通用层默认 CPU 多模态解码 + 核数限流**（`XTIER_CPU_IMAGE=1`、`XTIER_MM_CPU_WORKERS`，Tokenizer/API 进程 0 显存占用、避免默认 128 进程 fork 争抢 MoE 核）。依赖更新：`sglang-kernel 0.4.11`、`sgl-deep-gemm 0.2.9`、`sgl-fa3 0.1.0`、`tml-renderers 0.4.2`（torch 2.14.1+cu130 与 FlashInfer 0.7.4 不变）。移除上游已原生合入的 DS SM120 索引器与 EAGLE 热词表拒绝采样钩子（解锁上游 `use_fused_draft_sample`，GLM-5.3 每步 decode 快约 1–1.5 ms）。三个模型全量回归（含 DeepSeek 4 路高分多图 CPU 解码、固定验证、序号回绕与模拟 SM86）全部通过。[报告](reports/2026-11-22-sglang-4ce4137.md)
+- 2026-11-19：全链路 100% 无损预填突破 9,000 tok/s 与工具回传提速（保持 48K 默认分块不变）。通用核心层：①`xtier/backend/prefill.py` 的 `_run_fp4` 在锁页内存一次性预重排 `UE8M0` 权重缩放（消除 `_copy_stream` 上每块 3,840 次 GPU 核）、自适应扩至 24 个纯 DMA 暂存槽（`m < 2048` 用 8 槽）并在 `compute` 流统一分配防双流显存池割裂，以 L2 驻留 `uint8` 位图 `_mark_chunk_tokens` + `_compact_chunk_rows` 替代 `torch.unique`（省 171 ms/块）、以零同步 `_hist_rows` 替代 `torch.bincount`（消除每块 200 次 `.min()/.max().item()` 隐式流同步）、以保序单遍 `_reduce_band`（`BAND_ROWS=65536`、`FP4_ROWS=8192`，逐位相同）替代多遍累加、以 `_d2h_stream` + `_copy_stream` 全双工交叠 `CPU_SHARE` 并用 64-bit `_copy_pool_chunk8` 融合热池拷贝；②`csrc/engine/engine.cpp` 对 `m > 16`（`m * H <= 16M`）放开动态 guided 工作窃取与线程私有 L2 缓冲；③`xtier/cache/prefill.py` 复用常驻线程与锁页缓冲；④`xtier/platform.py` 为 HTTP 入口超长文本启用换行边界多线程并行 BPE 分词（68.2 万 token 1,570 → 208 ms，逐 token 一致）；⑤`xtier/cache/elastic.py` 补齐 `self.small` 联动与 2,048 暂存档位边界。DeepSeek 加速包（`xtier/packs/deepseek_v4/`）：①新增 `mhc_sm120.py`，提供逐位精确 PTX `mhc.post`（`T > 384` 时 60.1 → 4.4 ms，消除 48K 分块 +22.5 GiB 广播显存尖峰）、在 SM120 启用 24-bit 精确 `bf16x3` mHC 投影（5.54 → 1.94 ms）并为 `>=512` 行开启自调优 CUTLASS MXFP8 投影（`<512` 行保持 `b12x`）；②`wo_a.py` 新增 L2 分组 BF16 预填核（逐位相同，单层 23.4 → 15.7 ms）并将解码上限放宽到 96 行；③非末尾分块跳过冗余 SWA 重放，无冷专家时将混合/GPU 预填阈值调至 640（743 token 工具回传首字 2.07 → 1.12 s）。实测排除 `SLOT_TOKENS=24`（`BM=32` 放大槽核与暂存显存，吃掉 2 个弹性热槽且 `m=15..24` 反慢）。验证：58 项单测与 TSan / ASan 全绿；DeepSeek 两轮 `agent_bench` 冷 prefill 64K 5,719 / 7,713、500K 8,950 / 8,930 tok/s（384K–500K 达 8,894–9,085，458K 单次冷提示 9,180 tok/s），长回复 159.0 tok/s，13 段 PPL NLL 1.2003（v0.1.7 为 1.1990），`abuse_test` 44/44、序号回绕与 GLM-5.3 回归（双路照抄 0/8、NLL 1.3853）全部通过，全程日志 0 错误。[报告](reports/2026-11-19-lossless-9k-prefill.md)
+- 2026-11-18（v0.1.7）：全链路无损加速与 DSpark 上下文草稿检索（Recall）。通用核心层：①`xtier/backend/method.py` 在 `_fp4_ready` 成立时绕过 1K–6K 长度的 `_split_prefill`（原来传 `output_dtype=float32` 击穿 FP4 退化），4K 冷 prefill 969 → 1,694 tok/s（+75%），`agent_bench` 多轮工具回传中位首字 2.27 → 1.95 s；②`xtier/backend/prefill.py` 的 `_run_fp4` 改为每层单次 `mxfp8_quantize` 加融合 Triton Gather 与无原子 BF16→FP32 累加器，并按当层实际最大分片行数 `ws_cap` 收敛 CUTLASS 工作空间显存；③`csrc/tables/rows.cpp` 增加批内 ID 去重、16,384 页全局 `(fd, 4KB 页)` 去重与 LBA 升序并发 `pread`，并导出 `xtier_rows_prefetch` 后台缓存预热接口；④`xtier/cache/elastic.py` 禁止 `< max(hybrid_prefill_max, gpu_prefill_min)` 的无工作空间记录向 GPU prefill 跨模态外推显存，避免多轮变长会话跨过 1,024 阈值时误判空闲显存。DeepSeek 加速包（`xtier/packs/deepseek_v4/`）：①第 14 层 Engram 结束后在后台线程提前把下一块 48K 的 Engram 行预热进缓存（`XTIER_ENGRAM_LOOKAHEAD`），消除下一块第 1 层约 396 ms 的 NVMe 等待，合上通用项后每块 48K 净省 563 ms，README 的 DeepSeek 行重测为冷 prefill 64K 5,568 / 7,158、500K 7,677 / 7,590 tok/s；②接入 DSpark 上下文草稿检索（`recall/`，`XTIER_RECALL` 默认开，启动台新增「上下文草稿检索」开关）：在内存维护会话与近期回复的滚动哈希索引，修复折叠草稿下 `proposal.verify_ids` 同步，单卡未命中 0 GPU kernel 发射，主模型逐词验证无损；`agent_bench` 两轮 159 个请求合计 decode 180.4 tok/s（接受长度 4.79，每步 26.5 ms；长回复每步 28.8 ms），4 路并发 258.3 tok/s，代码改写与多子 agent 编辑并发 332–382 tok/s；③`wo_a` 分组投影上限 16 → 64 行、`b12x` 默认 1–32 行（逐位相同）、草稿 `markov_w2` 单行补齐到 2 行走 SM120 Tensor Core（每步 −0.30 ms）。验证：56 项单测与 TSan / ASan 全过（顺带补上 `tests/ple_blocks_check.py` 模拟批的 `query_start_loc` 字段）；DeepSeek、GLM-5.3、Qwen3.8 三个模型的整模型回归（1/2 路照抄全 0/8、PPL、64K / 520K、异常客户端）、两轮 `agent_bench` 及各 15 分钟 dsh 真实任务（分别完成 34 / 46 / 72 个任务、20 篇笔记门色召回全 3/3、0 失败）全部通过，序号回绕与 SM86 模拟照抄 0/8，全程日志 0 错误。[报告](reports/2026-11-18-lossless-prefill-recall.md)
+- 2026-11-14（v0.1.6）：跟进官方 SGLang main 084a5e9（27bc1a0 之后 592 个提交），XTier 运行时的代码不用改。依赖：FlashInfer 0.7.4、nvidia-cudnn-frontend 1.32.3、sgl-deep-gemm 0.2.8、sgl-flash-mla 1.0.5。17 个改了源码的被钩函数逐个对过，钩子指纹已更新。三个模型回归通过，decode 持平；DeepSeek 冷 prefill 快约 10%（64K 6,144–6,691、520K 6,761 tok/s，上游改了 DSv4 prefill 的分块），GLM、Qwen 持平。`tools/arch_check.py` 的模拟模式跟着 SGLang JIT 工具链的接口改了一处。换 FlashInfer 后第一次启动要编译内核，会慢几分钟。[报告](reports/2026-11-14-sglang-084a5e9.md)
+- 2026-11-12（v0.1.5）：DeepSeek V4.1 可以同时跑 4 个请求，4 个同时合计 254 tok/s（每步 49.7 ms；原来最多 2 个同时，合计约
+  175 tok/s），2 个同时 191 tok/s（每步 39.0 ms，原来 45 ms），只有一个请求时基本不变（每步 27.7–28.2 ms，原来 27.7 ms）。起因是 agent 会
+  派子 agent：原来第 3 个请求要排队，子 agent 读进来的内容还会把主会话的缓存挤出只有一个上下文大的 KV 池。改了五处：
+  ①`run-ds-xtier.sh` 的 `--max-running-requests` 2 → 4，多出的两档 CUDA 图和滑窗缓存占 0.37 GiB 显存。②启动台起服务时 KV 池从 512K 改成
+  1M token（`KV_POOL`；单个请求的上下文上限仍是 512K）：多的 512K token 占 0.86 GiB，decode 时每层少 1 个热专家槽；约 37 万 token 的会话在
+  3 个 8 万 token 的请求之后回来，缓存全在、首字 1.8 秒（512K 池被挤掉 12 万 token，要 20 秒）。③一次专家调用最多的 token 从 8 个改成
+  16 个（`XTIER_SLOT_TOKENS`，三个模型都一样；一个槽最多 128 条路由，top-10 的 Qwen 是 12 个）：两个请求的 12 行验证原来分 8 + 4 两次
+  调用，两个请求都用到的专家每次各算一遍，现在一次算完，固定验证下 2 / 4 个请求同时每步 45.3 → 42.0 ms、81.2 → 75.7 ms。④启动台的
+  DSpark 验证默认从固定改成变长，成本表按这个版本重测、测到 4 个请求（`tools/sps_profile.py` 默认测 1–4 个）：每步时间按验证的行数
+  6 行一档（6 / 12 / 18 / 24 行约 28 / 37–43 / 58–60 / 80 ms），请求多的时候少验一点更快。变长验证时启动脚本加上 SGLang 的
+  `--speculative-dspark-align-verify-tokens-to-graph-tier`：选好档位以后把补齐出来的行换成真的草稿 token（那些行反正要算），4 个请求同时
+  237–245 → 251–254 tok/s。`run-ds-xtier.sh` 单独运行时默认仍是固定验证，启动台上也可以选回固定。
+  ⑤FP8 投影的小批量快内核改成 1–24 行都走（`XTIER_MXFP8_B12X_ROWS=1-24`；3、4 个请求的 15、18、20、24 行原来不在名单里，1–32 行两个
+  内核的输出逐位相同）。修复：弹性热专家槽的低显存检查只看驱动报的空闲量，读完长提示后分配器缓存里的显存也算成了在用；1M 池下刚启动
+  就读 128K 提示会触发，额外的槽被全部收回、10 分钟不加（单请求每步 30.9 对 28.2 ms），现在先清分配器缓存再判断。README 的 DeepSeek 行按新的默认重测：冷 prefill 64K / 500K 5,561–6,082 / 6,658–6,689，长回复
+  每步 29.9 / 29.9 ms。验证：三个模型的整模型回归（照抄、PPL、64K / 520K、agent_bench、异常客户端）通过，DeepSeek 1–4 路照抄 0 错，
+  4 个请求占满 512K 池、放不下时排队、1M 池占到 100 万 token 都正常；单层测试覆盖到 16 个 token 的调用，CPU 引擎的线程和内存检查
+  0 报告。第二张卡当热专家池时一次调用仍是 8 个 token（没有真卡重测）；最小化配置（`ds41-mini-5090sim`）保持 2 个请求。
+  [报告](reports/2026-11-12-ds-four-requests.md)
+- 2026-11-11：DeepSeek V4.1 的 decode 每步少 0.6–0.8 ms，两个请求同时每步 52.3 → 44.0 ms（−16%）。重新剖了 decode 的一步：GPU 上的
+  热专家、FP8 投影、词表头都已经按显存带宽（约 1.0–1.15 TB/s）在读权重，没有空间。剩下一处：FP8 投影的小批量快内核
+  （FlashInfer b12x）只对 1、4、6 行开，DSpark 草稿模型的 5 行、两个请求同时的 10 和 12 行留在 CUTLASS 上，同样大小的 GEMM
+  125–159 µs 对 39–41 µs。加速包的默认行数改成 1、4、5、6、10、12（`XTIER_MXFP8_B12X_ROWS`）：草稿模型一遍 3.03 → 2.20 ms，
+  固定验证两个请求同时每步 52.3 → 44.0 ms；只换内核，实测两个内核的输出逐位相同，照抄 0 错。变长验证的
+  成本表（`configs/ds41-pro5000-nps4/sps-table.json`）按新的耗时重测：8 个以上 token 的额外成本 22–26 → 15–18 ms。两个请求同时
+  变长验证的吞吐基本没变（两个长回答合计 179 → 175 tok/s），固定验证追上来了：两个长回答合计 184 对 175 tok/s，采样聊天
+  154 对 165 tok/s，两种验证现在差不多（原来变长验证快 17%）。README 的 DeepSeek 两行改用固定验证（启动台默认）重测：冷 prefill
+  64K / 500K 5,554–6,122 / 6,656–6,681，长回复每步 29.6 / 29.5 ms（此前那两行是用测试机保存的变长验证
+  测的）。MiniMax 的启动脚本保持原来的 1、4、6 行（暂停开发，没有重测）。新单测 `tests/ds_mxfp8_rows_check.py`。
+  [报告](reports/2026-11-11-decode-step.md)
+- 2026-11-11：DeepSeek V4.1 的冷 prefill 快 28–35%，decode 不变。启动台默认的 prefill 分块从 22K 改成 48K：每读一块，每层都要把不在
+  热专家槽里的专家传上显卡，约 2.5 秒，和块里有多少 token 无关，块大了这段时间摊给更多 token（agent_bench 冷 prefill 64K / 500K
+  4,107 / 4,893 → 5,268–5,886 / 6,576–6,600 tok/s，长回复每步 30.3 → 30.2–30.7 ms）。大块的 forward 多用的显存从热专家槽里让：每层
+  基础槽 50 → 35，decode 时弹性热专家槽补回到 68；启动台按分块限制槽数（48K 至多 35、32K 至多 43、22K 及以下至多 50），关弹性时给出提示。
+  「Prefill 中穿插 decode」默认 48 → 72 步：另一个请求仍保持约 20% 的速度，最长停顿 4.7 → 7.4 秒。520K 提示、两个请求占满 512K KV 池、
+  两轮 agent_bench 实跑没有显存不足。GLM、Qwen 实测分块加大没有收益，不改；读长提示时让空闲的 CPU 分担 prefill
+  （`XTIER_PREFILL_CPU_SHARE=1`，启动台 DeepSeek 卡片「CPU 分担 prefill」，**DeepSeek 默认开**）：路由少的专家块不上传，交给 CPU
+  同时算，48K 分块下再快约 3%（agent_bench 开着两轮：冷 prefill 64K / 500K 5,246–6,230 / 6,620–6,721，长回复每步
+  30.3–30.5 ms），22K 分块下快 7–10%，decode 不变，输出和关着时有微小差别（照抄 0 错）。GLM、Qwen 没有这条路径：把它们的
+  大块 prefill 按专家拆给 CPU 实测更慢（128K 冷提示 GLM −33%、Qwen −6–11%），不开，代码没有合并。
+  `run-ds-xtier.sh` 自己的默认值没有改。[报告](reports/2026-11-11-prefill-chunk.md)
+- 2026-11-10（v0.1.4）：长提示在读时让另一个请求继续 decode。SGLang 调度时 prefill 优先，一个请求读 20 万 token 的冷提示时，另一个请求的 decode 停 40 秒左右。
+  启动台加选项「Prefill 中穿插 decode」（SGLang 自带的 `--prefill-decode-interval`），**默认开**：每读完一块先让另一个请求 decode 若干步。默认挡
+  （DeepSeek 48 步、GLM 64 步、Qwen 96 步）实测另一个请求保持约 22% 的速度，长提示首字晚 26–28%；没有请求在 decode 时不生效，单个请求的速度不变。
+  弹性热专家槽在一个提示的两块之间不再加槽（原来每块之间加上、下一块前又释放，DeepSeek 每块白传 8.4 GiB；`XTIER_CACHE_ELASTIC_IDLE_CHUNK`）。
+  新工具 `bench/interleave_probe.py`、测试 `tests/elastic_chunk_check.py`。详见[报告](reports/2026-11-10-prefill-interleave.md)。
+- 2026-11-10（v0.1.3）：稳定性审阅后的修复，正常路径的行为不变：
+  - 别的程序抢 CPU 时解码会慢十倍（专家线程占满几乎所有核，Linux 先按控制组分 CPU）：启动台给服务的 scope 设 `CPUWeight=10000`（`--cpu-weight`），
+    登录会话里的程序用新的 `tools/low_cpu.sh` 起；
+  - 解码循环里每步写盘的两样东西，盘卡住时解码跟着停：服务日志（启动台 `--log-dir` 放到可靠的盘）、SGLang 的指标文件（XTier 挪到 `/dev/shm`）；
+  - 装钩子时出错直接退出，不再带着半套 XTier 起；DeepSeek FP4 prefill 失败后的重跑不再用过期的驻留记录（会段错误）；decode 里 CPU 调用失败直接终止，不再输出 NaN；
+  - 冷存储：唯一副本记在存储自己的清单里，从别的目录启动不会再用读成零的专家重写记录；预留到一半失败时归还内存槽；`XTIER_COLD_UNITS` 两边解析一致；
+  - 弹性槽分批释放（一次超过 2048 个会整个失败）；崩溃时不再把几百 GiB 的内存写进核心转储（`XTIER_CORE_DUMP=1` 恢复）；
+  - 快速加载一开始就试 O_DIRECT；启动台显示服务退出的原因；`tools/check_sglang.py` 比对被钩函数的源码指纹和上游属性；
+  - 新测试 `prefill_fp4_retry_check`、`cold_sole_copy_check`、`elastic_release_check`、`tests/engine_san.sh`，`bench/abuse_test.py`。
+
+  详见[报告](reports/2026-11-10-stability-fixes.md)。
+- 2026-11-06（v0.1.2）：跟进官方 SGLang main 27bc1a0（6162b07 之后 562 个提交）。依赖：sgl-deep-gemm 0.2.6、sgl-flash-mla 1.0.2、humming-kernels 0.1.18，
+  新加 blake3，不再需要 flash-attn-4 和 kernels。XTier 跟着改了三处：
+  - SM12x 上 DSv4.1 索引器继续用 DeepGEMM 的 fp8_fp4 MQA-logits（新钩子挂在 `v41_indexer.is_sm100`）：27bc1a0 把它收窄到 SM100 系列，SM120 改走
+    torch / Triton 索引器后 520K prefill 慢 1.8 倍；
+  - Engram：XTier 替换的 `EngramEmbedding.__init__` 补上 SGLang 新加的 `mxfp4`、`row_bytes`（NVMe 行表只支持 FP8 的表）；
+  - 变长验证改用 SGLang 自己的按请求映射，删掉 #13 的两个钩子，`tests/engram_ragged_check.py` 改成检查 SGLang 的实现。
+
+  三个模型回归通过：照抄、序号回绕、PPL、64K / 520K、dsh 15 分钟，另外模拟 SM86 跑了 DeepSeek。详见[文档](reports/2026-11-06-sglang-27bc1a0.md)。
+- 2026-11-06（晚）：DeepSeek V4.1 的 DSpark 变长验证（`SGLANG_RAGGED_VERIFY_MODE=compact`）能跑对了：Engram 哈希按每个请求自己的历史算、低压缩比注意力
+  按请求起点映射打包的 token（来自 [#13](https://github.com/a775828b-dot/xtier/pull/13)，感谢 [cyrus-xc](https://github.com/cyrus-xc)；控制台部分没有合并）。DS 启动脚本的验证模式可以通过环境变量指定。
+  11-06 夜更正：当时的测试里成本表斜率为 0，compact 没有生效；配上本机实测的表（`tools/sps_profile.py`，启动台 DS 卡可选「变长」），
+  单请求不变、两个请求同时快 17%，照抄 0 错。默认仍是 static，其他机器请先测表。
+  `bench/copy_test.py`、`bench/agent_bench.py` 单个请求出错时记下来、最后非零退出。
+  详见[文档](reports/2026-11-06-ds-compact-verify.md)。
+- 2026-11-06（下午）：尾部跳过不再只管冷专家：decode 时 CPU 算的专家都可以跳（GPU 上的热专家照算，prefill 不跳，DSpark 草稿模型的层不动），
+  写法改成「保留/总共」（`XTIER_TAIL_SKIP=5/6`；单写一个数、总数和模型的 top-k 对不上，启动时报错）。引擎加 `xtier_forward_decode`（mailbox 用）
+  和 `xtier_tail_stats`，日志一行 `[xtier] tail skip K/N`。DeepSeek V4.1 Flash 1017 不卸载时 5/6 每步 −2.3%、4/6 −5.3%（GPU、CPU 两边已调平），
+  默认关。详见[文档](reports/2026-11-06-tail-skip-cpu.md)。
+- 2026-11-06：冷专家池的两个选项，从 Kimi K3.1 实验分支（`kimi-k31`，已归档）移植过来，都默认关，默认设置下以前的冷存储照常复用：
+  - 分段（`XTIER_COLD_UNITS=3`）：每片再切成 gate、up、其余三段，一条记录 24 段由 `XTIER_COLD_PARTS` 按盘速分，盘数不是 4 块或盘速不一样时用，存储名加 `-u3`。
+    `tools/cold_relayout.py` 把已有存储换成新布局（逐条读回比对，DS 268.9 GiB 用 116 s）。Kimi 上 4 块 PCIe 5.0 加 2 块傲腾按 5:5:5:5:2:2 分，decode +13.6%。
+  - 尾部跳过（`XTIER_TAIL_SKIP=R`，会改变输出）：decode 一步里每个 token 都排在第 R 名以后的冷专家不读、不算，不重新归一化；`XTIER_TAIL_SKIP_EVAL=1`、
+    `bench/ppl_eval.py --top N`、`bench/kl_compare.py` 测精度。DS 卸载 30%、R = 4 时每步冷读 −37%、decode 约 +5%，NLL 在波动内；Kimi R = 9 时 decode 2.1 倍。
+  新测试 `tests/tail_skip_check.py`；`tests/cold_passes_check.py` 可以接任意块盘。详见[文档](reports/2026-11-06-cold-units-tail-skip.md)。
+- 2026-11-01（v0.1.1）：修了 DeepSeek 在 RTX 30 / 40 系上第一个请求就崩（`Unsupported architecture for sparse decode fwd`）。SGLang 10-23 把 V4 后端改成
+  经 `flash_mla_interface` 调 FlashMLA，XTier 10-30 跟进 6162b07 后，`packs/deepseek_v4` 的钩子还挂在旧入口上；旧入口还在，所以启动检查查不出
+  （iounstone 发现，[#10](https://github.com/a775828b-dot/xtier/pull/10)）。修复后在 RTX PRO 5000 上模拟 SM86 跑整模型：照抄 0 错，NLL 1.19735（升级前 1.19867）。真卡还要等他确认。
+  发布前清单加了模拟 SM86 这一步。
 - 2026-11-01（v0.1.0）：全面代码审计后的修复。稳定性：DeepSeek 的 CUTLASS 内核在加载权重前编译（不再在第一个请求里现编、被内存守护杀掉）；换槽序号回绕；split
   prefill、混合 prefill、冷专家写盘的线程报错不再被吞；专家没加载全、钩子没生效、调度入口改名都在启动时报错；未知的 `XTIER_*` 启动时警告；测试 FAIL 一律非零退出，加
   `tools/repo_check.py` 和 CI。查明同一提示词重算 logprob 摆动来自 top-k 输出顺序，不是 bug；几项换槽参数和提示词预热 A/B 没有收益，默认不变。详见[文档](reports/2026-11-01-audit-fixes.md)。

@@ -1,9 +1,9 @@
 // Ported from lkqmoe 0.5.6 (commit 93edcc1).
 // Independent NVFP4 CPU MoE, generic over the model: hidden size H and expert
-// intermediate size I (both multiples of 64), 10..512 experts, top-k<=10, optional
+// intermediate size I (both multiples of 64), 10..512 experts, top-k<=16, optional
 // SwiGLU clamp limit, set per plan at creation. Qwen3.8 (2560/640), DeepSeek V4.1
 // (5120/2304) and GLM-5.3 (4096/2048) shapes are template-specialised from the same code;
-// other shapes use the runtime instantiation. Decode uses <=8 tokens; synchronous prefill groups up to 2048.
+// other shapes use the runtime instantiation. Decode calls hold <=24 tokens (DECODE_M); synchronous prefill groups up to 2048.
 // BF16 input; FP32 SiLU, intermediate, down projection, accumulation and output.
 // Kernels: AVX512 BF16 (+VBMI) when compiled for it, else AVX2/FMA (Zen2 and other hosts
 // without AVX512). CMake builds this file once per ISA (XTIER_IMPL_PREFIX set, one library each)
@@ -82,8 +82,8 @@ namespace {
 #define XTIER_DOWN_R4 4
 #endif
 static_assert(XTIER_DOWN_R4==1||XTIER_DOWN_R4==2||XTIER_DOWN_R4==4,"XTIER_DOWN_R4 must be 1, 2 or 4");
-constexpr int MAX_M=XTIER_PREFILL_MICRO_TOKENS,MAX_K=10,MAX_BATCH=2048,MAX_EXPERTS=512,
-              MAX_ROUTES=MAX_EXPERTS+(MAX_BATCH*MAX_K+MAX_M-1)/MAX_M,MAX_NODES=16,DECODE_M=8;
+constexpr int MAX_M=XTIER_PREFILL_MICRO_TOKENS,MAX_K=16,MAX_BATCH=2048,MAX_EXPERTS=512,
+              MAX_ROUTES=MAX_EXPERTS+(MAX_BATCH*MAX_K+MAX_M-1)/MAX_M,MAX_NODES=16,DECODE_M=24;
 static_assert(MAX_M==4||MAX_M==8,"XTIER_PREFILL_MICRO_TOKENS must be 4 or 8");
 constexpr float fp4[16]={0,.5f,1,1.5f,2,3,4,6,-0.f,-.5f,-1,-1.5f,-2,-3,-4,-6};
 constexpr uint16_t tobf(float v) { uint32_t u=__builtin_bit_cast(uint32_t,v);u+=0x7fff+((u>>16)&1);return uint16_t(u>>16); }
@@ -160,6 +160,57 @@ inline void asfloat(__m512bh a,__m512 &lo,__m512 &hi) {
     lo=_mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm512_castsi512_si256(z)),16));
     hi=_mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm512_extracti64x4_epi64(z,1)),16));
 }
+alignas(64) constexpr auto ue8m0_f32=[] {
+    std::array<float,256> t{};
+    for(int s=0;s<255;s++)t[s]=s?__builtin_bit_cast(float,uint32_t(s)<<23):pow2(-127);
+    return t;
+}();
+inline __m512 e4m3x16_to_f32(__m128i bytes) {
+    const __m512i u=_mm512_cvtepu8_epi32(bytes);
+    const __m512i sign=_mm512_slli_epi32(_mm512_and_si512(u,_mm512_set1_epi32(0x80)),24);
+    const __m512i mag=_mm512_and_si512(u,_mm512_set1_epi32(0x7F));
+    const __m512i norm=_mm512_add_epi32(_mm512_slli_epi32(mag,20),_mm512_set1_epi32(120<<23));
+    const __m512i sub_tbl=_mm512_setr_epi32(
+        0x00000000,0x3b000000,0x3b800000,0x3bc00000,
+        0x3c000000,0x3c200000,0x3c400000,0x3c600000,
+        0,0,0,0,0,0,0,0);
+    const __m512i sub=_mm512_permutexvar_epi32(mag,sub_tbl);
+    const __mmask16 is_sub=_mm512_cmplt_epu32_mask(mag,_mm512_set1_epi32(8));
+    const __mmask16 is_nan=_mm512_cmpeq_epi32_mask(mag,_mm512_set1_epi32(0x7F));
+    __m512i bits=_mm512_mask_mov_epi32(norm,is_sub,sub);
+    bits=_mm512_maskz_mov_epi32(~is_nan,_mm512_or_si512(sign,bits));
+    return _mm512_castsi512_ps(bits);
+}
+inline void unpack_mxfp8_f32(const uint8_t *p,const uint8_t *s,__m512 &lo,__m512 &hi) {
+    const __m512 sc=_mm512_set1_ps(ue8m0_f32[s[0]]);
+    lo=_mm512_mul_ps(e4m3x16_to_f32(_mm_loadu_si128((const __m128i*)p)),sc);
+    hi=_mm512_mul_ps(e4m3x16_to_f32(_mm_loadu_si128((const __m128i*)(p+16))),sc);
+}
+inline __m512bh unpack_mxfp8(const uint8_t *p,const uint8_t *s) {
+    const int sc=s[0];
+    if(__builtin_expect(sc>=10&&sc<=246,1)) {
+        // Exact 32-wide BF16 decode without vpermw: E4M3FN has <=3 mantissa bits (exact in BF16) and UE8M0 is a pure power of 2.
+        // For sc in [10..246], every E4M3 subnormal (exp>=118+sc-127>=1) and normal (exp<=135+sc-127<=254) stays normal BF16.
+        // Subnormal correction (mag=1..7): true_unbiased - (mag<<4) fits in signed int8 * 16: {-17,-10,-7,-4,-3,-2,-1}*16.
+        // Saturating +120 puts mag=0..7 at vpshufb indices 8..15 (bit7=0) and mag=8..127 at >=128 (bit7=1 -> 0).
+        const __m256i raw=_mm256_loadu_si256((const __m256i*)p);
+        const __m256i mask7f=_mm256_set1_epi8(0x7F);
+        const __m256i mag=_mm256_and_si256(raw,mask7f);
+        const __m256i idx=_mm256_adds_epu8(mag,_mm256_set1_epi8(120));
+        const __m256i delta_tbl=_mm256_setr_epi8(
+            0,0,0,0,0,0,0,0, 0,-17,-10,-7,-4,-3,-2,-1,
+            0,0,0,0,0,0,0,0, 0,-17,-10,-7,-4,-3,-2,-1);
+        const __m256i adj8=_mm256_add_epi8(mag,_mm256_shuffle_epi8(delta_tbl,idx));
+        const __mmask32 valid=_mm256_test_epi8_mask(mag,mag)&_mm256_cmpneq_epi8_mask(mag,mask7f);
+        const __mmask32 neg=_mm256_movepi8_mask(raw)&valid;
+        const __m512i shifted=_mm512_slli_epi16(_mm512_cvtepi8_epi16(adj8),4);
+        const __m512i val=_mm512_maskz_add_epi16(valid,shifted,_mm512_set1_epi16(int16_t((sc-7)<<7)));
+        return (__m512bh)_mm512_mask_add_epi16(val,neg,val,_mm512_set1_epi16(int16_t(0x8000)));
+    }
+    __m512 lo,hi;
+    unpack_mxfp8_f32(p,s,lo,hi);
+    return _mm512_cvtne2ps_pbh(hi,lo);
+}
 #else
 // AVX2: 32 weights (16 bytes, two E4M3 scales s[0], s[1]) -> FP32 weights 0..7, 8..15, 16..23,
 // 24..31 in w[0..3], the BF16 table values widened. Per scale, two vpshufb pick the low and high
@@ -197,6 +248,31 @@ inline float hsum(__m256 v) {
 }
 // BF16 rounding kept in FP32 (XTIER_DOWN_BF16 intermediate on AVX2).
 inline float round_bf16(float v) {return __builtin_bit_cast(float,uint32_t(tobf(v))<<16);}
+alignas(64) constexpr auto ue8m0_f32=[] {
+    std::array<float,256> t{};
+    for(int s=0;s<255;s++)t[s]=s?__builtin_bit_cast(float,uint32_t(s)<<23):pow2(-127);
+    return t;
+}();
+inline __m256 e4m3x8_to_f32(const uint8_t *p) {
+    const __m128i b=_mm_loadl_epi64((const __m128i*)p);
+    const __m256i u=_mm256_cvtepu8_epi32(b);
+    const __m256i sign=_mm256_slli_epi32(_mm256_and_si256(u,_mm256_set1_epi32(0x80)),24);
+    const __m256i mag=_mm256_and_si256(u,_mm256_set1_epi32(0x7F));
+    const __m256i norm=_mm256_add_epi32(_mm256_slli_epi32(mag,20),_mm256_set1_epi32(120<<23));
+    const __m256i sub_tbl=_mm256_setr_epi32(
+        0x00000000,0x3b000000,0x3b800000,0x3bc00000,
+        0x3c000000,0x3c200000,0x3c400000,0x3c600000);
+    const __m256i sub=_mm256_permutevar8x32_epi32(sub_tbl,mag);
+    const __m256i is_sub=_mm256_cmpgt_epi32(_mm256_set1_epi32(8),mag);
+    const __m256i is_nan=_mm256_cmpeq_epi32(mag,_mm256_set1_epi32(0x7F));
+    __m256i bits=_mm256_blendv_epi8(norm,sub,is_sub);
+    bits=_mm256_andnot_si256(is_nan,_mm256_or_si256(sign,bits));
+    return _mm256_castsi256_ps(bits);
+}
+inline void unpack32_mxfp8(const uint8_t *p,const uint8_t *s,__m256 w[4]) {
+    const __m256 sc=_mm256_set1_ps(ue8m0_f32[s[0]]);
+    for(int k=0;k<4;k++)w[k]=_mm256_mul_ps(e4m3x8_to_f32(p+8*k),sc);
+}
 #endif  // XTIER_AVX512
 
 // Worker nodes. Every expert's Gate/Up rows (I) and Down rows (H) are split evenly over the
@@ -576,6 +652,7 @@ struct ColdIO {ColdRead read;ColdSubmit submit;ColdFinish finish;};
 struct PlanBase {
     virtual ~PlanBase()=default;
     virtual int forward(int,int,const uint16_t*,const int32_t*,const float*,float*)=0;
+    virtual int forward_decode(int,int,const uint16_t*,const int32_t*,const float*,float*)=0;
     virtual void set_read_only(bool)=0;
     virtual void timings(double*)=0;
     virtual void shape(int*) const=0;
@@ -583,6 +660,7 @@ struct PlanBase {
     virtual int node_count() const=0;
     virtual void shard(int,void**,size_t*) const=0;
     virtual void set_swiglu(float alpha,float beta)=0;
+    virtual void set_situ(float gate_cap,float up_cap)=0;
     virtual int place(int expert,int slot)=0;
     virtual int slot_table(int32_t *table)=0;
     virtual int slot_pieces(int slot,int node,void **pointers,size_t *bytes) const=0;
@@ -591,17 +669,30 @@ struct PlanBase {
     virtual int pin(int expert)=0;
     virtual void unpin(int slot)=0;
     virtual void cold_stats(double *out)=0;
+    virtual void tail_stats(double *out)=0;
 };
-template<bool MX> class Plan: public PlanBase {
-    static constexpr int scale_format=MX?1:0,scale_shift=MX?5:4;
+template<int FMT> class Plan: public PlanBase {
+    static constexpr int scale_format=FMT,scale_shift=(FMT==0)?4:5,weight_shift=(FMT==2)?0:1;
     const std::array<uint16_t,16>* bf_table=lut.data();
 #if XTIER_AVX512
     const std::array<float,16>* fp_table=flut.data();
-    __m512bh unpack(const uint8_t* p,const uint8_t* s) const {if constexpr(MX)return ::unpack(p,s,bf_table,true);else return ::unpack(p,s);}
-    void unpack_f32(const uint8_t* p,const uint8_t* s,__m512& a,__m512& b) const {if constexpr(MX)::unpack_f32(p,s,a,b,fp_table,true);else ::unpack_f32(p,s,a,b);}
+    __m512bh unpack(const uint8_t* p,const uint8_t* s) const {
+        if constexpr(FMT==2)return ::unpack_mxfp8(p,s);
+        else if constexpr(FMT==1)return ::unpack(p,s,bf_table,true);
+        else return ::unpack(p,s);
+    }
+    void unpack_f32(const uint8_t* p,const uint8_t* s,__m512& a,__m512& b) const {
+        if constexpr(FMT==2)::unpack_mxfp8_f32(p,s,a,b);
+        else if constexpr(FMT==1)::unpack_f32(p,s,a,b,fp_table,true);
+        else ::unpack_f32(p,s,a,b);
+    }
 #else
     const std::array<uint8_t,32>* byte_table=blut.data();
-    void unpack32(const uint8_t* p,const uint8_t* s,__m256 w[4]) const {if constexpr(MX)::unpack32(p,s,w,byte_table,true);else ::unpack32(p,s,w);}
+    void unpack32(const uint8_t* p,const uint8_t* s,__m256 w[4]) const {
+        if constexpr(FMT==2)::unpack32_mxfp8(p,s,w);
+        else if constexpr(FMT==1)::unpack32(p,s,w,byte_table,true);
+        else ::unpack32(p,s,w);
+    }
 #endif
     void copy_scales(uint8_t* dst,const uint8_t* src,size_t count) {
         std::memcpy(dst,src,count);
@@ -611,6 +702,9 @@ template<bool MX> class Plan: public PlanBase {
     // GPT-OSS SwiGLU (MiniMax M3): gate*sigmoid(alpha*gate)*(up+beta) after the clamp; 1 / 0 = the plain SiLU path
     float swiglu_alpha=1.f,swiglu_beta=0.f;
     void set_swiglu(float alpha,float beta) override {swiglu_alpha=alpha;swiglu_beta=beta;}
+    // Soft-capped SiTU (Inkling-2): (gcap*tanh(g/gcap))*sigmoid(g)*(ucap*tanh(u/ucap)); 0/0 disables
+    float situ_gate_cap=0.f,situ_up_cap=0.f;
+    void set_situ(float gcap,float ucap) override {situ_gate_cap=gcap;situ_up_cap=ucap;}
     std::shared_ptr<Executor> pool;
     std::vector<Shard> shards;  // one per worker node
     // RAM slots (xtier_create4, cold experts on NVMe): the shards hold `slots` experts' weights; slot_of[e] is expert
@@ -626,15 +720,22 @@ template<bool MX> class Plan: public PlanBase {
     std::vector<int> cold_taken;      // the slots the reads in flight land in
     std::vector<int32_t> cold_split;  // the routes of the two passes
     std::vector<float> cold_late;     // the second pass's output
-    std::vector<int32_t> cold_file,pins;   // cold_file, cold_offset: per expert and node part
-    bool stored(int e) const {return cold_file[size_t(e)*nodes]>=0;}
+    std::vector<int32_t> cold_file,pins;   // cold_file, cold_offset: per expert, node part and unit
+    int cold_units=1;                      // XTIER_COLD_UNITS: a node part's units on the drives (1 or 3)
+    bool stored(int e) const {return cold_file[size_t(e)*nodes*cold_units]>=0;}
+    // XTIER_TAIL_SKIP (0: off; changes the output): see tail_skip. Counts: decode-path calls it looked at, the distinct
+    // experts they routed to here, the ones it left out, of those the ones not in RAM (reads saved)
+    int tail_rank=0,tail_total=0,tail_tokens=8;   // K, N of XTIER_TAIL_SKIP=K/N
+    long long tail_calls=0,tail_experts=0,tail_skipped=0,cold_tail_skipped=0;
+    std::vector<int32_t> tail_ids;
+    std::vector<int> tail_min;
     std::vector<long long> cold_offset,cold_mark,cold_stamp;
     std::vector<double> cold_score;
     std::vector<int> cold_used,cold_miss;
     double cold_log=0;                       // log of the per-forward decay
     long long cold_forwards=0,cold_loads=0;
     double cold_seconds=0;
-    long long cold_small_forwards=0,cold_small_loads=0;   // the forwards of at most 8 tokens (decode steps)
+    long long cold_small_forwards=0,cold_small_loads=0;   // the forwards of at most DECODE_M tokens (decode calls)
     double cold_small_seconds=0;
     std::mutex resident_lock;
     int nodes=4;
@@ -686,11 +787,11 @@ template<bool MX> class Plan: public PlanBase {
             const size_t e=size_t(expert_of[slot]),gi=slot*IN,di=slot*HN;
             size_t srcg=e*2*I+node*IN,srcu=srcg+I;
             size_t srcd=e*H+node*HN;
-            std::memcpy(s.gate.get()+gi*(H/2),source13+srcg*(H/2),IN*(H/2));
-            std::memcpy(s.up.get()+gi*(H/2),source13+srcu*(H/2),IN*(H/2));
+            std::memcpy(s.gate.get()+gi*(H>>weight_shift),source13+srcg*(H>>weight_shift),IN*(H>>weight_shift));
+            std::memcpy(s.up.get()+gi*(H>>weight_shift),source13+srcu*(H>>weight_shift),IN*(H>>weight_shift));
             copy_scales(s.sg.get()+gi*(H>>scale_shift),scale13+srcg*(H>>scale_shift),IN*(H>>scale_shift));
             copy_scales(s.su.get()+gi*(H>>scale_shift),scale13+srcu*(H>>scale_shift),IN*(H>>scale_shift));
-            std::memcpy(s.down.get()+di*(I/2),source2+srcd*(I/2),HN*(I/2));
+            std::memcpy(s.down.get()+di*(I>>weight_shift),source2+srcd*(I>>weight_shift),HN*(I>>weight_shift));
             copy_scales(s.sd.get()+di*(I>>scale_shift),scale2+srcd*(I>>scale_shift),HN*(I>>scale_shift));
         }
     }
@@ -703,6 +804,7 @@ template<bool MX> class Plan: public PlanBase {
         // Locals: stores into the intermediate must not force reloads of float members.
         float *__restrict const out_mid=mid;const float limit=swiglu_limit;
         const float alpha=swiglu_alpha,beta=swiglu_beta;const bool oai=alpha!=1.f||beta!=0.f;
+        const float gcap=situ_gate_cap,ucap=situ_up_cap;const bool situ=gcap>0.f||ucap>0.f;
         const float scale_gate=globals13[2*group_expert(g)],scale_up=globals13[2*group_expert(g)+1];
         const auto &s=shards[node];const auto &group=groups[g];const size_t slot=size_t(group.slot);
         const uint16_t *xs[M];for(int t=0;t<M;t++)xs[t]=input+size_t(group.token[t])*H;
@@ -716,8 +818,8 @@ template<bool MX> class Plan: public PlanBase {
                 __m512bh x[M];for(int t=0;t<M;t++)x[t]=(__m512bh)_mm512_loadu_si512(xs[t]+c);
                 for(int j=0;j<R;j++) {
                     size_t base=slot*IN+r+j;
-                    __m512bh a=unpack(s.gate.get()+base*(H/2)+c/2,s.sg.get()+base*(H>>scale_shift)+(c>>scale_shift));
-                    __m512bh b=unpack(s.up.get()+base*(H/2)+c/2,s.su.get()+base*(H>>scale_shift)+(c>>scale_shift));
+                    __m512bh a=unpack(s.gate.get()+base*(H>>weight_shift)+(c>>weight_shift),s.sg.get()+base*(H>>scale_shift)+(c>>scale_shift));
+                    __m512bh b=unpack(s.up.get()+base*(H>>weight_shift)+(c>>weight_shift),s.su.get()+base*(H>>scale_shift)+(c>>scale_shift));
                     for(int t=0;t<M;t++) {
                         ag[j][t]=_mm512_dpbf16_ps(ag[j][t],a,x[t]);au[j][t]=_mm512_dpbf16_ps(au[j][t],b,x[t]);
                     }
@@ -731,7 +833,15 @@ template<bool MX> class Plan: public PlanBase {
                     up=std::min(std::max(up,-limit),limit);
                     gate=std::min(gate,limit);
                 }
-                float value=oai?(gate/(1.f+std::exp(-alpha*gate)))*(up+beta):(gate/(1.f+std::exp(-gate)))*up;
+                float value;
+                if(situ) {
+                    float sig=1.f/(1.f+std::exp(-gate));
+                    float gc=gcap>0.f?gcap*std::tanh(gate/gcap):gate;
+                    float uc=ucap>0.f?ucap*std::tanh(up/ucap):up;
+                    value=gc*sig*uc;
+                } else {
+                    value=oai?(gate/(1.f+std::exp(-alpha*gate)))*(up+beta):(gate/(1.f+std::exp(-gate)))*up;
+                }
                 size_t at=(size_t(group.row)+t)*I+node*IN+r+j;
                 if(down_bf16)reinterpret_cast<uint16_t*>(out_mid)[at]=tobf(value);
                 else out_mid[at]=value;
@@ -753,7 +863,7 @@ template<bool MX> class Plan: public PlanBase {
                 for(int t=0;t<M;t++)x[t]=(__m512bh)_mm512_loadu_si512(in_mid+(size_t(group.row)+t)*I+c);
                 for(int j=0;j<R;j++) {
                     size_t base=slot*HN+r+j;
-                    __m512bh w=unpack(s.down.get()+base*(I/2)+c/2,s.sd.get()+base*(I>>scale_shift)+(c>>scale_shift));
+                    __m512bh w=unpack(s.down.get()+base*(I>>weight_shift)+(c>>weight_shift),s.sd.get()+base*(I>>scale_shift)+(c>>scale_shift));
                     for(int t=0;t<M;t++)acc[j][t]=_mm512_dpbf16_ps(acc[j][t],w,x[t]);
                 }
             }
@@ -783,9 +893,9 @@ template<bool MX> class Plan: public PlanBase {
                     size_t base=slot*HN+r+j;
                     __m512 lo,hi;
 #if XTIER_DOWN_F32_LUT
-                    unpack_f32(s.down.get()+base*(I/2)+c/2,s.sd.get()+base*(I>>scale_shift)+(c>>scale_shift),lo,hi);
+                    unpack_f32(s.down.get()+base*(I>>weight_shift)+(c>>weight_shift),s.sd.get()+base*(I>>scale_shift)+(c>>scale_shift),lo,hi);
 #else
-                    asfloat(unpack(s.down.get()+base*(I/2)+c/2,s.sd.get()+base*(I>>scale_shift)+(c>>scale_shift)),lo,hi);
+                    asfloat(unpack(s.down.get()+base*(I>>weight_shift)+(c>>weight_shift),s.sd.get()+base*(I>>scale_shift)+(c>>scale_shift)),lo,hi);
 #endif
                     for(int t=0;t<M;t++) {
                         acc[j][t]=_mm512_fmadd_ps(lo,xl[t],acc[j][t]);
@@ -810,6 +920,7 @@ template<bool MX> class Plan: public PlanBase {
         const int H=HC?HC:hidden,I=IC?IC:inter,IN=I/nodes;
         float *__restrict const out_mid=mid;const float limit=swiglu_limit;const bool round=down_bf16;
         const float alpha=swiglu_alpha,beta=swiglu_beta;const bool oai=alpha!=1.f||beta!=0.f;
+        const float gcap=situ_gate_cap,ucap=situ_up_cap;const bool situ=gcap>0.f||ucap>0.f;
         const float scale_gate=globals13[2*group_expert(g)],scale_up=globals13[2*group_expert(g)+1];
         const auto &s=shards[node];const auto &group=groups[g];const size_t slot=size_t(group.slot);
         const uint16_t *x1=input+size_t(group.token[t0])*H;
@@ -831,7 +942,7 @@ template<bool MX> class Plan: public PlanBase {
             const uint8_t *gw[R],*uw[R],*gs[R],*us[R];
             for(int j=0;j<R;j++) {
                 size_t base=slot*IN+r+j;
-                gw[j]=s.gate.get()+base*(H/2);uw[j]=s.up.get()+base*(H/2);
+                gw[j]=s.gate.get()+base*(H>>weight_shift);uw[j]=s.up.get()+base*(H>>weight_shift);
                 gs[j]=s.sg.get()+base*(H>>scale_shift);us[j]=s.su.get()+base*(H>>scale_shift);
             }
             for(int c=0;c<H;c+=32) {
@@ -840,7 +951,7 @@ template<bool MX> class Plan: public PlanBase {
                 for(int j=0;j<R;j++) {
                     // Per accumulator the FMAs run block by block, low then high eight weights.
                     __m256 w[4];
-                    unpack32(gw[j]+c/2,gs[j]+(c>>scale_shift),w);
+                    unpack32(gw[j]+(c>>weight_shift),gs[j]+(c>>scale_shift),w);
                     for(int t=0;t<MT;t++) {
                         __m256 *ga=ag+(j*MT+t)*S;
                         for(int k=0;k<4;k++) {
@@ -849,7 +960,7 @@ template<bool MX> class Plan: public PlanBase {
                             ga[(k&1)*(S-1)]=_mm256_fmadd_ps(w[k],xk,ga[(k&1)*(S-1)]);
                         }
                     }
-                    unpack32(uw[j]+c/2,us[j]+(c>>scale_shift),w);
+                    unpack32(uw[j]+(c>>weight_shift),us[j]+(c>>scale_shift),w);
                     for(int t=0;t<MT;t++) {
                         __m256 *ua=au+(j*MT+t)*S;
                         for(int k=0;k<4;k++) {
@@ -868,7 +979,15 @@ template<bool MX> class Plan: public PlanBase {
                     up=std::min(std::max(up,-limit),limit);
                     gate=std::min(gate,limit);
                 }
-                float value=oai?(gate/(1.f+std::exp(-alpha*gate)))*(up+beta):(gate/(1.f+std::exp(-gate)))*up;
+                float value;
+                if(situ) {
+                    float sig=1.f/(1.f+std::exp(-gate));
+                    float gc=gcap>0.f?gcap*std::tanh(gate/gcap):gate;
+                    float uc=ucap>0.f?ucap*std::tanh(up/ucap):up;
+                    value=gc*sig*uc;
+                } else {
+                    value=oai?(gate/(1.f+std::exp(-alpha*gate)))*(up+beta):(gate/(1.f+std::exp(-gate)))*up;
+                }
                 // The intermediate stays FP32 here; XTIER_DOWN_BF16 rounds its values only.
                 out_mid[(size_t(group.row)+t0+t)*I+node*IN+r+j]=round?round_bf16(value):value;
             }
@@ -888,10 +1007,10 @@ template<bool MX> class Plan: public PlanBase {
         for(int r=begin;r<end;r+=R) {
             __m256 acc[R*MT*S];for(int q=0;q<R*MT*S;q++)acc[q]=_mm256_setzero_ps();
             const uint8_t *dw[R],*ds[R];
-            for(int j=0;j<R;j++){size_t base=slot*HN+r+j;dw[j]=s.down.get()+base*(I/2);ds[j]=s.sd.get()+base*(I>>scale_shift);}
+            for(int j=0;j<R;j++){size_t base=slot*HN+r+j;dw[j]=s.down.get()+base*(I>>weight_shift);ds[j]=s.sd.get()+base*(I>>scale_shift);}
             for(int c=0;c<I;c+=32) {
                 for(int j=0;j<R;j++) {
-                    __m256 w[4];unpack32(dw[j]+c/2,ds[j]+(c>>scale_shift),w);
+                    __m256 w[4];unpack32(dw[j]+(c>>weight_shift),ds[j]+(c>>scale_shift),w);
                     for(int t=0;t<MT;t++) {
                         __m256 *a=acc+(j*MT+t)*S;
                         for(int k=0;k<4;k++)a[(k&1)*(S-1)]=_mm256_fmadd_ps(w[k],_mm256_loadu_ps(rows[t]+c+8*k),a[(k&1)*(S-1)]);
@@ -947,7 +1066,7 @@ template<bool MX> class Plan: public PlanBase {
     template<int HC,int IC> void run(int node,int lane,int lanes) {
         const int H=HC?HC:hidden,I=IC?IC:inter,IN=I/nodes,HN=H/nodes;
         if(phase==1) {
-            if(dynamic&&m<=DECODE_M) {
+            if(dynamic) {
                 const int total=groups_n*IN;
                 for(int q,size;(size=claim(node,total,gate_grain,2,lanes,q))>0;) {
                     int stop=q+size;
@@ -994,7 +1113,7 @@ template<bool MX> class Plan: public PlanBase {
                 gate_any<HC,IC>(groups[g].count,node,g,begin,end);
             }
         } else {
-            if(dynamic&&m<=DECODE_M) {
+            if(dynamic&&size_t(m)*H<=16777216) {
                 // Chunks keep the four-row microkernel boundaries and the private
                 // accumulation of the static split below.
                 float *local=local_buffer(size_t(m)*H);
@@ -1068,19 +1187,19 @@ template<bool MX> class Plan: public PlanBase {
         for(int g=0;g<groups_n;g++) {
             size_t e=groups[g].slot;
             if(phase==1) {
-                stream(s.gate.get()+(e*rows+begin)*(H/2),(end-begin)*(H/2));
-                stream(s.up.get()+(e*rows+begin)*(H/2),(end-begin)*(H/2));
+                stream(s.gate.get()+(e*rows+begin)*(H>>weight_shift),(end-begin)*(H>>weight_shift));
+                stream(s.up.get()+(e*rows+begin)*(H>>weight_shift),(end-begin)*(H>>weight_shift));
                 stream(s.sg.get()+(e*rows+begin)*(H>>scale_shift),(end-begin)*(H>>scale_shift));
                 stream(s.su.get()+(e*rows+begin)*(H>>scale_shift),(end-begin)*(H>>scale_shift));
             } else {
-                stream(s.down.get()+(e*rows+begin)*(I/2),(end-begin)*(I/2));
+                stream(s.down.get()+(e*rows+begin)*(I>>weight_shift),(end-begin)*(I>>weight_shift));
                 stream(s.sd.get()+(e*rows+begin)*(I>>scale_shift),(end-begin)*(I>>scale_shift));
             }
         }
 #if XTIER_AVX512
-        static volatile long long sink;sink=_mm512_reduce_add_epi64(acc);
+        long long v=_mm512_reduce_add_epi64(acc);asm volatile("" : : "r"(v) : "memory");
 #else
-        static volatile long long sink;sink=_mm256_extract_epi64(acc,0)+_mm256_extract_epi64(acc,3);
+        long long v=_mm256_extract_epi64(acc,0)+_mm256_extract_epi64(acc,3);asm volatile("" : : "r"(v) : "memory");
 #endif
     }
     void task(int node,int lane,int lanes) {
@@ -1089,6 +1208,8 @@ template<bool MX> class Plan: public PlanBase {
         if(hidden==2560&&inter==640)run<2560,640>(node,lane,lanes);        // Qwen3.8 Flash Next
         else if(hidden==5120&&inter==2304)run<5120,2304>(node,lane,lanes); // DeepSeek V4.1 Flash
         else if(hidden==4096&&inter==2048)run<4096,2048>(node,lane,lanes); // GLM-5.3 Flash
+        else if(hidden==1536&&inter==1536)run<1536,1536>(node,lane,lanes); // Hunyuan-4-Flash
+        else if(hidden==4608&&inter==2304)run<4608,2304>(node,lane,lanes); // Inkling-2-Small
         else run<0,0>(node,lane,lanes);
     }
 
@@ -1107,8 +1228,8 @@ public:
          const uint8_t *s2,const float *g13,const float *g2,int format=0,int slot_count=0,const int32_t *resident=nullptr)
         :hidden(h),inter(i),experts(e),swiglu_limit(limit),pool(get_executor(n)),globals13(g13,g13+e*2),
          globals2(g2,g2+e),source13(w13),source2(w2),scale13(s13),scale2(s2),groups(MAX_ROUTES) {
-        if(format<0||format>1)throw std::runtime_error("Unknown scale format");
-        if(format) {
+        if(format<0||format>2)throw std::runtime_error("Unknown scale format");
+        if(format==1) {
             bf_table=mx_tables().bf.data();
 #if XTIER_AVX512
             fp_table=mx_tables().fp.data();
@@ -1143,9 +1264,9 @@ public:
         const size_t IN=I/nodes,HN=H/nodes,S=slots;
         for(int node=0;node<nodes;node++) {
             auto &s=shards[node];const int mem=topology().memory[node];
-            s.gate=alloc(S*IN*(H/2),mem);s.up=alloc(S*IN*(H/2),mem);
+            s.gate=alloc(S*IN*(H>>weight_shift),mem);s.up=alloc(S*IN*(H>>weight_shift),mem);
             s.sg=alloc(S*IN*(H>>scale_shift),mem);s.su=alloc(S*IN*(H>>scale_shift),mem);
-            s.down=alloc(S*HN*(I/2),mem);s.sd=alloc(S*HN*(I>>scale_shift),mem);
+            s.down=alloc(S*HN*(I>>weight_shift),mem);s.sd=alloc(S*HN*(I>>scale_shift),mem);
         }
         if(const char *v=std::getenv("XTIER_DOWN_BF16"))down_bf16=std::string(v)=="1";
         if(const char *v=std::getenv("XTIER_DYNAMIC"))dynamic=std::stoi(v);
@@ -1154,6 +1275,18 @@ public:
         if(const char *v=std::getenv("XTIER_DOWN_GRAIN"))down_grain=std::stoi(v);
         if(gate_grain<2||gate_grain%2||down_grain<4||down_grain%4)
             throw std::runtime_error("XTIER_GATE_GRAIN must be even, XTIER_DOWN_GRAIN a multiple of 4");
+        // XTIER_TAIL_SKIP=K/N (keep/total, see tail_skip); unset, empty or 0: off
+        if(const char *v=std::getenv("XTIER_TAIL_SKIP");v&&*v&&std::string(v)!="0") {
+            // digits/digits, nothing else (xtier/cache/tail.py setting: the same rule)
+            const std::string s(v);const size_t slash=s.find('/');
+            bool ok=slash!=std::string::npos&&slash>=1&&slash<=4&&s.size()-slash-1>=1&&s.size()-slash-1<=4;
+            for(size_t j=0;ok&&j<s.size();j++)ok=j==slash||std::isdigit(static_cast<unsigned char>(s[j]));
+            if(ok){tail_rank=std::stoi(s.substr(0,slash));tail_total=std::stoi(s.substr(slash+1));}
+            if(!ok||tail_rank<1||tail_rank>=tail_total)
+                throw std::runtime_error("XTIER_TAIL_SKIP must be keep/total, e.g. 5/6 (got "+s+")");
+        }
+        // 0: never (XTIER_TAIL_SKIP_EVAL alone)
+        if(const char *v=std::getenv("XTIER_TAIL_SKIP_TOKENS"))tail_tokens=*v?std::max(0,std::atoi(v)):8;
         size_t decode_bytes=(size_t(DECODE_M)*MAX_K*I*sizeof(float)+63)/64*64;
         decode_mid.reset(static_cast<float*>(std::aligned_alloc(64,decode_bytes)));
         if(!decode_mid)throw std::bad_alloc();
@@ -1161,9 +1294,17 @@ public:
         std::lock_guard<std::mutex> lock(pool->call_lock);dispatch(0);
     }
     int forward(int tokens,int k,const uint16_t *x,const int32_t *ids,const float *rw,float *y) {
+        return run(tokens,k,x,ids,rw,y,false);
+    }
+    // The decode path's forward (the CUDA bridge's slots: decode steps, verify windows, short prompts): XTIER_TAIL_SKIP
+    int forward_decode(int tokens,int k,const uint16_t *x,const int32_t *ids,const float *rw,float *y) override {
+        return run(tokens,k,x,ids,rw,y,true);
+    }
+    int run(int tokens,int k,const uint16_t *x,const int32_t *ids,const float *rw,float *y,bool decode) {
         std::unique_lock<std::mutex> guard(call_lock,std::try_to_lock);
         if(!guard.owns_lock())throw std::runtime_error("Plan does not permit concurrent callers");
         if(tokens<1||tokens>MAX_BATCH||k<1||k>MAX_K||!x||!ids||!rw||!y)throw std::runtime_error("Invalid input");
+        if(decode)ids=tail_skip(tokens,k,ids,rw);
         void *reads=cold_store?ensure_resident(tokens,k,ids):nullptr;
         if(!reads)return compute(tokens,k,x,ids,rw,y);
         // Experts being read (overlap): first the routes to the experts in RAM, then the others once their reads
@@ -1187,6 +1328,42 @@ public:
         for(size_t j=0;j<rows;j++)y[j]+=cold_late[j];
         last_times[0]+=phases[0];last_times[1]+=phases[1];
         return first+second;
+    }
+    // XTIER_TAIL_SKIP=K/N (keep/total; Strata's STRATA_ROUTE_TAIL_SKIP=K, which skips experts on NVMe only; N must be
+    // the call's top-k): a decode-path call (forward_decode) of at most XTIER_TAIL_SKIP_TOKENS tokens (8: a decode
+    // step, one request's speculative verify window) leaves out every expert it routes to that no token of the call
+    // has among its K largest routes (by weight within the token's top-N; ties: the earlier route first), in RAM or
+    // not: neither read nor computed, its routes become -1 (they add nothing), the other routes keep their weights (no
+    // renormalisation). Routes that come as -1 (the GPU's: the expert pool) are not computed here; their weights still
+    // count for the ranks. Returns ids, or a copy with those routes taken out.
+    const int32_t *tail_skip(int tokens,int k,const int32_t *ids,const float *rw) {
+        if(tail_rank<=0||k!=tail_total||tokens>tail_tokens)return ids;
+        tail_min.assign(experts,k);
+        int distinct=0;
+        for(int t=0;t<tokens;t++)for(int q=0;q<k;q++) {
+            const int e=ids[t*k+q];
+            if(e<0||e>=experts)continue;
+            const float w=rw[t*k+q];int r=0;
+            for(int p=0;p<k;p++){const float v=rw[t*k+p];r+=v>w||(v==w&&p<q);}
+            distinct+=tail_min[e]==k;
+            tail_min[e]=std::min(tail_min[e],r);
+        }
+        tail_calls++;tail_experts+=distinct;
+        bool any=false;
+        for(int t=0;t<tokens*k&&!any;t++){const int e=ids[t];any=e>=0&&e<experts&&tail_min[e]>=tail_rank;}
+        if(!any)return ids;
+        tail_ids.assign(ids,ids+size_t(tokens)*k);
+        for(int j=0;j<tokens*k;j++) {
+            const int e=tail_ids[j];
+            if(e<0||e>=experts||tail_min[e]<tail_rank)continue;
+            if(tail_min[e]<k) {   // counted once a call
+                tail_skipped++;
+                if(cold_store&&slot_of[e]<0)cold_tail_skipped++;
+                tail_min[e]=k+1;
+            }
+            tail_ids[j]=-1;
+        }
+        return tail_ids.data();
     }
     // One pass over the routes (-1: skipped) into y.
     int compute(int tokens,int k,const uint16_t *x,const int32_t *ids,const float *rw,float *y) {
@@ -1259,7 +1436,7 @@ public:
     // started: returns their ticket (finish_reads); else returns nullptr once they landed.
     void *ensure_resident(int tokens,int k,const int32_t *ids) {
         const long long now=++cold_forwards;
-        if(tokens<=8)cold_small_forwards++;
+        if(tokens<=DECODE_M)cold_small_forwards++;
         cold_used.clear();
         for(int j=0;j<tokens*k;j++) {
             const int e=ids[j];
@@ -1274,8 +1451,14 @@ public:
         std::vector<int> taken;
         {
             std::lock_guard<std::mutex> g(resident_lock);
+            // a call that cannot have all its experts in RAM fails, and the slots it reserved so far are free again
+            // (their experts stay on NVMe): kept reserved they would be lost to every later call (2026-11-10 audit R5)
+            auto fail=[&](const std::string &why) {
+                for(int s:taken)expert_of[s]=-1;
+                throw std::runtime_error(why);
+            };
             for(int e:cold_miss) {
-                if(!stored(e))throw std::runtime_error("Expert "+std::to_string(e)+" is neither in RAM nor on NVMe");
+                if(!stored(e))fail("Expert "+std::to_string(e)+" is neither in RAM nor on NVMe");
                 int best=-1;double low=0;
                 for(int s=0;s<slots;s++) {
                     if(pins[s])continue;
@@ -1287,31 +1470,40 @@ public:
                     }
                     if(best<0||u<low){best=s;low=u;}
                 }
-                if(best<0)throw std::runtime_error("No RAM slot for expert "+std::to_string(e));
+                if(best<0)fail("No RAM slot for expert "+std::to_string(e)+": the call routes to "+
+                               std::to_string(cold_used.size())+" experts, "+std::to_string(cold_miss.size())+
+                               " of them not in RAM, "+std::to_string(slots)+" RAM slots");
                 if(expert_of[best]>=0)slot_of[expert_of[best]]=-1;
                 expert_of[best]=-2;
                 taken.push_back(best);
             }
         }
         const size_t H=hidden,I=inter,IN=I/nodes,HN=H/nodes;
-        const size_t sizes[6]={IN*(H/2),IN*(H/2),IN*(H>>scale_shift),IN*(H>>scale_shift),HN*(I/2),HN*(I>>scale_shift)};
-        const int jobs=int(cold_miss.size())*nodes;
+        const size_t sizes[6]={IN*(H>>weight_shift),IN*(H>>weight_shift),IN*(H>>scale_shift),IN*(H>>scale_shift),HN*(I>>weight_shift),HN*(I>>scale_shift)};
+        // a job per unit of a node part (cold.py _unit_pieces): one unit, the six pieces; three units of four pieces each,
+        // the gate piece and the up piece each in four 512-byte aligned quarters, then the scales and the down piece
+        const int U=cold_units,n=U==1?6:4;
+        const size_t quarter=sizes[0]/4/512*512;   // the gate and the up piece are the same size
+        const int jobs=int(cold_miss.size())*nodes*U;
         std::vector<int> files(jobs);std::vector<long long> offsets(jobs);
-        std::vector<void*> dst(size_t(jobs)*6);std::vector<size_t> len(size_t(jobs)*6);
-        for(size_t q=0;q<cold_miss.size();q++)for(int node=0;node<nodes;node++) {
-            const size_t j=q*nodes+node,s=size_t(taken[q]);const int e=cold_miss[q];const auto &sh=shards[node];
+        std::vector<void*> dst(size_t(jobs)*n);std::vector<size_t> len(size_t(jobs)*n);
+        for(size_t q=0;q<cold_miss.size();q++)for(int node=0;node<nodes;node++)for(int t=0;t<U;t++) {
+            const size_t j=(q*nodes+node)*U+t,s=size_t(taken[q]);const int e=cold_miss[q];const auto &sh=shards[node];
             uint8_t *base[6]={sh.gate.get(),sh.up.get(),sh.sg.get(),sh.su.get(),sh.down.get(),sh.sd.get()};
-            files[j]=cold_file[size_t(e)*nodes+node];offsets[j]=cold_offset[size_t(e)*nodes+node];
-            for(int p=0;p<6;p++){dst[j*6+p]=base[p]+s*sizes[p];len[j*6+p]=sizes[p];}
+            const size_t at=(size_t(e)*nodes+node)*U+t;
+            files[j]=cold_file[at];offsets[j]=cold_offset[at];
+            if(U==1)for(int p=0;p<6;p++){dst[j*6+p]=base[p]+s*sizes[p];len[j*6+p]=sizes[p];}
+            else if(t<2)for(int r=0;r<4;r++){dst[j*4+r]=base[t]+s*sizes[t]+r*quarter;len[j*4+r]=r<3?quarter:sizes[t]-3*quarter;}
+            else for(int p=2;p<6;p++){dst[j*4+p-2]=base[p]+s*sizes[p];len[j*4+p-2]=sizes[p];}
         }
         cold_taken=taken;
         if(cold_overlap) {
             std::vector<int> group(size_t(jobs),0);
-            void *ticket=cold_io.submit(cold_store,jobs,files.data(),offsets.data(),dst.data(),len.data(),6,group.data(),1);
+            void *ticket=cold_io.submit(cold_store,jobs,files.data(),offsets.data(),dst.data(),len.data(),n,group.data(),1);
             if(!ticket){release_taken();throw std::runtime_error("Reading cold experts from NVMe failed");}
             return ticket;
         }
-        if(cold_io.read(cold_store,jobs,files.data(),offsets.data(),dst.data(),len.data(),6)) {
+        if(cold_io.read(cold_store,jobs,files.data(),offsets.data(),dst.data(),len.data(),n)) {
             release_taken();
             throw std::runtime_error("Reading cold experts from NVMe failed");
         }
@@ -1335,14 +1527,20 @@ public:
         }
         const double spent=std::chrono::duration<double>(std::chrono::steady_clock::now()-t0).count();
         cold_loads+=(long long)cold_miss.size();cold_seconds+=spent;
-        if(tokens<=8){cold_small_loads+=(long long)cold_miss.size();cold_small_seconds+=spent;}
+        if(tokens<=DECODE_M){cold_small_loads+=(long long)cold_miss.size();cold_small_seconds+=spent;}
     }
     int attach_cold(void *store,const ColdIO *io,const int32_t *files,const long long *offsets,const float *scores,
                     float half_life) override {
         std::unique_lock<std::mutex> guard(call_lock,std::try_to_lock);
         if(!guard.owns_lock()||!store||!io||!io->read||!io->submit||!io->finish||!files||!offsets||!(half_life>0))return -1;
-        // per expert and node part ([e*nodes+n]): where the part's six pieces are in the store
-        cold_file.assign(files,files+size_t(experts)*nodes);cold_offset.assign(offsets,offsets+size_t(experts)*nodes);
+        // per expert, node part and unit ([(e*nodes+n)*units+t]): where the unit's pieces are in the store (cold.py: one
+        // unit of the part's six pieces, or three units, see ensure_resident)
+        // xtier/cache/cold.py _units checked it and wrote it back as 1 or 3; anything else would read another layout
+        const std::string units=std::getenv("XTIER_COLD_UNITS")?std::getenv("XTIER_COLD_UNITS"):"1";
+        if(units!="1"&&units!="3")return -1;
+        cold_units=units=="3"?3:1;
+        const size_t entries=size_t(experts)*nodes*cold_units;
+        cold_file.assign(files,files+entries);cold_offset.assign(offsets,offsets+entries);
         for(int e=0;e<experts;e++)if(slot_of[e]<0&&!stored(e))return -1;   // in neither RAM nor the store
         cold_score.assign(experts,0.0);
         if(scores)for(int e=0;e<experts;e++)cold_score[e]=scores[e];
@@ -1365,10 +1563,16 @@ public:
         std::lock_guard<std::mutex> g(resident_lock);
         if(slot>=0&&slot<int(pins.size())&&pins[slot]>0)pins[slot]--;
     }
-    // forwards, experts read from NVMe, seconds spent reading; the same for the forwards of at most 8 tokens
+    // forwards, experts read from NVMe, seconds spent reading; the same for the forwards of at most 24 tokens; experts
+    // not in RAM XTIER_TAIL_SKIP left out (reads saved, once a call)
     void cold_stats(double *out) override {
         out[0]=double(cold_forwards);out[1]=double(cold_loads);out[2]=cold_seconds;
         out[3]=double(cold_small_forwards);out[4]=double(cold_small_loads);out[5]=cold_small_seconds;
+        out[6]=double(cold_tail_skipped);
+    }
+    // XTIER_TAIL_SKIP: the decode-path calls it looked at, the distinct experts they routed to here, the ones left out
+    void tail_stats(double *out) override {
+        out[0]=double(tail_calls);out[1]=double(tail_experts);out[2]=double(tail_skipped);
     }
     // Placement, from the plan's one caller between forwards (the call lock guards it): expert into slot; the expert
     // the slot held, -1 if none; -2 invalid, -3 a forward in progress.
@@ -1394,14 +1598,14 @@ public:
         if(slot<0||slot>=slots||node<0||node>=nodes)return -1;
         const size_t H=hidden,I=inter,IN=I/nodes,HN=H/nodes,S=size_t(slot);const auto &s=shards[node];
         uint8_t *base[6]={s.gate.get(),s.up.get(),s.sg.get(),s.su.get(),s.down.get(),s.sd.get()};
-        const size_t sizes[6]={IN*(H/2),IN*(H/2),IN*(H>>scale_shift),IN*(H>>scale_shift),HN*(I/2),HN*(I>>scale_shift)};
+        const size_t sizes[6]={IN*(H>>weight_shift),IN*(H>>weight_shift),IN*(H>>scale_shift),IN*(H>>scale_shift),HN*(I>>weight_shift),HN*(I>>scale_shift)};
         for(int j=0;j<6;j++){pointers[j]=base[j]+S*sizes[j];bytes[j]=sizes[j];}
         return 0;
     }
     void shard(int node,void **pointers,size_t *bytes) const {
         const size_t E=slots,H=hidden,I=inter,IN=I/nodes,HN=H/nodes;const auto &s=shards[node];
         const Bytes *all[6]={&s.gate,&s.up,&s.sg,&s.su,&s.down,&s.sd};
-        size_t sizes[6]={E*IN*(H/2),E*IN*(H/2),E*IN*(H>>scale_shift),E*IN*(H>>scale_shift),E*HN*(I/2),E*HN*(I>>scale_shift)};
+        size_t sizes[6]={E*IN*(H>>weight_shift),E*IN*(H>>weight_shift),E*IN*(H>>scale_shift),E*IN*(H>>scale_shift),E*HN*(I>>weight_shift),E*HN*(I>>scale_shift)};
         for(int j=0;j<6;j++){pointers[j]=all[j]->get();bytes[j]=sizes[j];}
     }
 };
@@ -1436,9 +1640,10 @@ void *XTIER_API(xtier_create3)(int hidden,int inter,int experts,int threads,floa
         const bool empty=!w13&&!w2&&!s13&&!s2;   // all four null: shards allocated, not filled
         if(experts<10||experts>MAX_EXPERTS||threads<1||threads>128||(!empty&&(!w13||!w2||!s13||!s2))||!g13||!g2)
             throw std::runtime_error("Invalid create arguments");
-        if(scale_format==1)return new Handle{std::make_shared<Plan<true>>(hidden,inter,experts,threads,swiglu_limit,w13,w2,s13,s2,g13,g2,1)};
+        if(scale_format==2)return new Handle{std::make_shared<Plan<2>>(hidden,inter,experts,threads,swiglu_limit,w13,w2,s13,s2,g13,g2,2)};
+        if(scale_format==1)return new Handle{std::make_shared<Plan<1>>(hidden,inter,experts,threads,swiglu_limit,w13,w2,s13,s2,g13,g2,1)};
         if(scale_format!=0)throw std::runtime_error("Unknown scale format");
-        return new Handle{std::make_shared<Plan<false>>(hidden,inter,experts,threads,swiglu_limit,w13,w2,s13,s2,g13,g2,0)};
+        return new Handle{std::make_shared<Plan<0>>(hidden,inter,experts,threads,swiglu_limit,w13,w2,s13,s2,g13,g2,0)};
     }catch(const std::exception &e){last_error=e.what();return nullptr;}
 }
 void *XTIER_API(xtier_create4)(int hidden,int inter,int experts,int slots,int threads,float swiglu_limit,int scale_format,
@@ -1456,12 +1661,15 @@ void *XTIER_API(xtier_create4)(int hidden,int inter,int experts,int slots,int th
         if(experts<10||experts>MAX_EXPERTS||slots<1||slots>experts||threads<1||threads>128
            ||(!empty&&(!w13||!w2||!s13||!s2))||!g13||!g2||!resident)
             throw std::runtime_error("Invalid create arguments");
-        if(scale_format==1)
-            return new Handle{std::make_shared<Plan<true>>(hidden,inter,experts,threads,swiglu_limit,w13,w2,s13,s2,g13,g2,1,
-                                                           slots,resident)};
-        if(scale_format!=0)throw std::runtime_error("Unknown scale format");
-        return new Handle{std::make_shared<Plan<false>>(hidden,inter,experts,threads,swiglu_limit,w13,w2,s13,s2,g13,g2,0,
+        if(scale_format==2)
+            return new Handle{std::make_shared<Plan<2>>(hidden,inter,experts,threads,swiglu_limit,w13,w2,s13,s2,g13,g2,2,
                                                         slots,resident)};
+        if(scale_format==1)
+            return new Handle{std::make_shared<Plan<1>>(hidden,inter,experts,threads,swiglu_limit,w13,w2,s13,s2,g13,g2,1,
+                                                        slots,resident)};
+        if(scale_format!=0)throw std::runtime_error("Unknown scale format");
+        return new Handle{std::make_shared<Plan<0>>(hidden,inter,experts,threads,swiglu_limit,w13,w2,s13,s2,g13,g2,0,
+                                                    slots,resident)};
     }catch(const std::exception &e){last_error=e.what();return nullptr;}
 }
 int XTIER_API(xtier_cold_attach)(void *plan,void *store,void *io,const int32_t *files,const long long *offsets,
@@ -1496,6 +1704,12 @@ int XTIER_API(xtier_set_swiglu)(void *plan,float alpha,float beta) {
     if(!plan||!(alpha>0.f)){last_error="Invalid SwiGLU parameters";return -1;}
     static_cast<Handle*>(plan)->plan->set_swiglu(alpha,beta);return 0;
 }
+int XTIER_API(xtier_set_situ)(void *plan,float gate_cap,float up_cap) {
+    if(!plan||!std::isfinite(gate_cap)||gate_cap<0.f||!std::isfinite(up_cap)||up_cap<0.f){
+        last_error="Invalid SiTU parameters";return -1;
+    }
+    static_cast<Handle*>(plan)->plan->set_situ(gate_cap,up_cap);return 0;
+}
 int XTIER_API(xtier_shape)(void *plan,int *out) {
     if(!plan||!out){last_error="Invalid shape query";return -1;}
     static_cast<Handle*>(plan)->plan->shape(out);return 0;
@@ -1511,6 +1725,11 @@ int XTIER_API(xtier_forward)(void *plan,int m,int k,const uint16_t *x,const int3
     try {if(!plan)throw std::runtime_error("Null plan");return static_cast<Handle*>(plan)->plan->forward(m,k,x,ids,rw,y);}
     catch(const std::exception &e){last_error=e.what();return -1;}
 }
+int XTIER_API(xtier_forward_decode)(void *plan,int m,int k,const uint16_t *x,const int32_t *ids,const float *rw,float *y) {
+    try {if(!plan)throw std::runtime_error("Null plan");return static_cast<Handle*>(plan)->plan->forward_decode(m,k,x,ids,rw,y);}
+    catch(const std::exception &e){last_error=e.what();return -1;}
+}
+void XTIER_API(xtier_tail_stats)(void *plan,double *out) {if(plan&&out)static_cast<Handle*>(plan)->plan->tail_stats(out);}
 void *XTIER_API(xtier_retain)(void *plan) {
     try {if(!plan)throw std::runtime_error("Null plan");return new Handle{static_cast<Handle*>(plan)->plan};}
     catch(const std::exception&e){last_error=e.what();return nullptr;}

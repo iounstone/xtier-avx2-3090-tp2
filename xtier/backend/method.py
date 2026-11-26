@@ -10,7 +10,8 @@ leaves the expert tensors alone and the shards are read from the checkpoint file
 layer whose cold-store records match the checkpoint fills its RAM slots from the store.
 
 Forward, per call of m tokens:
-- m <= XTIER_DECODE_MAX (and always inside CUDA-graph capture): through the mailbox, in slots of up to 8 tokens.
+- m <= XTIER_DECODE_MAX (and always inside CUDA-graph capture): through the mailbox, in slots of up to 16 tokens
+  (slot_width: XTIER_SLOT_TOKENS, within the 128 routes a slot holds), so the requests of a decode step share calls.
   A packing kernel stores the inputs into the slot's mapped pinned memory, stream memory operations hand the request
   to the CPU dispatcher and wait for it, an unpacking kernel reads the FP32 output. Capturable, no host sync.
   With token flags (active_flags) a caller can drop tokens of these calls: their routes become -1 in the packing.
@@ -27,6 +28,7 @@ input dtype.
 """
 
 import dataclasses
+import functools
 import logging
 import os
 import threading
@@ -38,12 +40,27 @@ from sglang.srt.layers.quantization.base_config import FusedMoEMethodBase
 from xtier import config, platform
 from xtier.backend import direct, formats, kernels
 from xtier.backend.prefill import Prefill
+from xtier.cache import tail
 from xtier.engine import CpuPlan, Mailbox, placement
 
 logger = logging.getLogger(__name__)
-SLOT_TOKENS = 8      # tokens per mailbox slot (engine DECODE_M)
-MAX_TOP_K = 10
+SLOT_TOKENS = 24     # tokens per mailbox slot at the most (engine DECODE_M, mailbox MAX_SLOT_M, cache/pool.py MAX_M)
+SLOT_ROUTES = 144    # routes (tokens x top-k) per slot: 24 tokens at top-6 (DS4.1), 18 at top-8, 14 at top-10
+MAX_TOP_K = 16
 DECODE_ROWS = 256    # rows of the shared decode output buffer (fixed: captured graphs keep its address)
+
+
+@functools.lru_cache
+def slot_width(k):
+    """Tokens of one decode call of top-k k: XTIER_SLOT_TOKENS (16 by default), within the routes a slot holds (16
+    tokens up to top-8, 12 at top-10). Until 2026-11-12 a call held 8: two requests' 12 DSpark verify rows were calls of
+    8 and 4, and an expert both requests routed to was computed in each (DeepSeek V4.1, RTX PRO 5000: a step of two
+    requests 45.3 -> 42.0 ms, of four 81.2 -> 75.7 ms, one request unchanged; docs/reports/2026-11-12-ds-four-requests.md).
+    With the second GPU's pool 8, as measured there: cache/second.py stages 8 rows a call."""
+    width = min(config.slot_tokens(), SLOT_TOKENS, SLOT_ROUTES // k)
+    if os.environ.get('XTIER_GPU2_SLOTS', '') not in ('', '0'):
+        width = min(width, 8)
+    return max(1, width)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -62,6 +79,7 @@ class XTierMoEMethod(FusedMoEMethodBase):
     _localized = False
     _registered = 0      # layers whose shards are pinned and caches filled
     _copy_noted = False  # a layer XTIER_FAST_LOAD could not read was logged
+    _tail_checked = False   # per layer: its top-k checked against XTIER_TAIL_SKIP=K/N (tail.check)
 
     def __init__(self, gpu_method, layer_config: LayerConfig):
         self.gpu_method = gpu_method
@@ -74,6 +92,7 @@ class XTierMoEMethod(FusedMoEMethodBase):
         self._source = None     # where the bulk parameters come from: 'copy' (the loader), 'direct', 'store'
         self._reads = []        # 'direct': the noted reads of the layer's expert tensors (direct.locate)
         self._cold_plan = None  # 'store': the layer's cold.LayerPlan
+        self._cold_max_width = None
 
     # -- construction ---------------------------------------------------------------------------------------------
     def create_weights(self, layer, num_experts, hidden_size, intermediate_size_per_partition, params_dtype,
@@ -247,6 +266,16 @@ class XTierMoEMethod(FusedMoEMethodBase):
             how = ', being read from the cold store'
         else:
             prefill_cold = cold.attach(self.plan, lp, inputs, self.format.name) if lp else None
+        if lp is not None:   # a mailbox call (decode) reads the experts it misses all at once, it cannot go in passes
+            top_k = getattr(layer, 'top_k', None) or MAX_TOP_K
+            w_def = slot_width(top_k)
+            min_w = min(16, w_def)
+            min_need = min(self.experts, min_w * top_k)
+            if self.plan.slots < min_need:
+                raise RuntimeError(f'xtier cold: layer {self.cfg.layer_id} keeps {self.plan.slots} experts in RAM, a '
+                                   f'decode call of {min_w} tokens can route to {min_need}: lower XTIER_COLD_FRACTION')
+            if self.plan.slots < min(self.experts, w_def * top_k):
+                self._cold_max_width = max(1, self.plan.slots // top_k)
         # uploads from the engine's shards; copies the global scales (pointers 4, 5) now
         self.prefill = Prefill(self.experts, pointers, native=self.plan, hidden=self.hidden, inter=self.inter,
                                swiglu_limit=self.swiglu_limit, swiglu_alpha=self.swiglu_alpha,
@@ -314,9 +343,15 @@ class XTierMoEMethod(FusedMoEMethodBase):
         k = ids.shape[1]
         if not 1 <= k <= MAX_TOP_K:
             raise ValueError(f'xtier: top-k {k} not supported')
+        if not self._tail_checked:   # the draft model's layers (DSpark's: top-3) keep every route: the engine skips
+            if not self.cfg.draft:   # only in calls of top-k N
+                tail.check(k)
+            self._tail_checked = True
         capturing = torch.cuda.is_current_stream_capturing()
         if not capturing and XTierMoEMethod._registered < len(XTierMoEMethod.layers):
             XTierMoEMethod._register_all()
+        if not capturing and m > config.decode_max() and tail.eval_rank() and not self.cfg.draft:   # measuring only
+            weights = tail.prefill_mask(self.pool, ids, weights, tail.eval_rank())
         if not capturing and m > config.decode_max() and self.pool is not None and not self.pool.full:
             from xtier.cache import pool as cache_pool
             cache_pool.record_prompt(self.pool, ids)   # XTIER_CACHE_PROMPT=1: the prompt warms the expert cache
@@ -324,10 +359,14 @@ class XTierMoEMethod(FusedMoEMethodBase):
         if timed:
             torch.cuda.current_stream().synchronize()
             t0 = time.perf_counter()
+        rsf = layer.moe_runner_config.routed_scaling_factor
+        scale = float(rsf) if (rsf is not None and rsf != 1.0 and not layer.should_fuse_routed_scaling_factor_in_topk) else 1.0
+        decode_fused = False
         if m <= config.decode_max() or capturing:
             if not capturing:   # short prompts never reach a prefill branch: the policy must start here too
                 self._cache_start()
-            out = self._decode(x, ids, weights, m, k)
+            out = self._decode(x, ids, weights, m, k, out_bf16=True, scale=scale)
+            decode_fused = True
             self.calls['decode'] += 1
         elif self.pool is not None and self.pool.full and config.resident_prefill():
             from xtier.cache.prefill import resident_prefill
@@ -341,7 +380,10 @@ class XTierMoEMethod(FusedMoEMethodBase):
         elif 0 < config.gpu_prefill_min() <= m or (self.pool is not None and self.pool.full):
             self._cache_start()
             split = config.split_prefill_max()
-            if (self.pool is None or not self.pool.full) and m <= split and self.prefill.chunk < self.experts:
+            fp4_direct = (os.environ.get('XTIER_FP4_BYPASS_SPLIT', '1') != '0'
+                          and os.environ.get('XTIER_PREFILL_FP4') == '1'
+                          and self.prefill._fp4_ready(torch.bfloat16))
+            if (self.pool is None or not self.pool.full) and m <= split and self.prefill.chunk < self.experts and not fp4_direct:
                 out = self._split_prefill(x, ids, weights, m, k)
                 self.calls['split_prefill'] += 1
             else:
@@ -356,35 +398,42 @@ class XTierMoEMethod(FusedMoEMethodBase):
         if timed:
             torch.cuda.current_stream().synchronize()
             self._time(m, time.perf_counter() - t0)
-        out = out.to(x.dtype)
-        rsf = layer.moe_runner_config.routed_scaling_factor
-        if rsf is not None and rsf != 1.0 and not layer.should_fuse_routed_scaling_factor_in_topk:
-            out.mul_(rsf)
+        if not decode_fused:
+            out = out.to(x.dtype)
+            if scale != 1.0:
+                out.mul_(scale)
         return StandardCombineInput(hidden_states=out)
 
-    def _decode(self, x, ids, weights, m, k):
+    def _decode(self, x, ids, weights, m, k, out_bf16=False, scale=1.0):
         H = self.hidden
         if m > DECODE_ROWS:
             raise ValueError(f'xtier: a {m}-token call on the decode path (decode buffer: {DECODE_ROWS} tokens); prefill '
                              'cannot be captured in a CUDA graph (--cuda-graph-backend-prefill disabled), and '
                              'XTIER_DECODE_MAX must stay below the buffer')
-        out = XTierMoEMethod._decode_out.get(H)
-        if out is None:
-            out = XTierMoEMethod._decode_out[H] = torch.empty((DECODE_ROWS, H), dtype=torch.float32, device=x.device)
+        if out_bf16:
+            out = torch.empty((m, H), dtype=torch.bfloat16, device=x.device)
+            elem = 2
+        else:
+            out = XTierMoEMethod._decode_out.get(H)
+            if out is None:
+                out = XTierMoEMethod._decode_out[H] = torch.empty((DECODE_ROWS, H), dtype=torch.float32, device=x.device)
+            elem = 4
         stream = torch.cuda.current_stream().cuda_stream
         active = XTierMoEMethod._active
-        for start in range(0, m, SLOT_TOKENS):
-            n = min(SLOT_TOKENS, m - start)
+        width = min(slot_width(k), self._cold_max_width) if self._cold_max_width else slot_width(k)
+        for start in range(0, m, width):
+            n = min(width, m - start)
             xs, ids_s, ws = x.data_ptr() + start * H * 2, ids.data_ptr() + start * k * 4, weights.data_ptr() + start * k * 4
             act = active.data_ptr() + start * 4 if active is not None else 0
+            out_ptr = out.data_ptr() + start * H * elem
             if self.pool is not None:
-                self.pool.decode(stream, n, k, xs, ids_s, ws, out.data_ptr() + start * H * 4, act)
+                self.pool.decode(stream, n, k, xs, ids_s, ws, out_ptr, act, out_bf16=out_bf16, scale=scale)
                 continue
             slot = self.mailbox.slot(stream, n, k)
             kernels.pack(slot, n, k, xs, ids_s, ws, H, act)
             self.mailbox.notify(stream, n, k)
-            kernels.unpack(slot, n, out.data_ptr() + start * H * 4, H)
-        return out[:m]
+            kernels.unpack(slot, n, out_ptr, H, out_bf16=out_bf16, scale=scale)
+        return out if out_bf16 else out[:m]
 
     def _cpu_prefill(self, x, ids, weights, m, k):
         H = self.hidden

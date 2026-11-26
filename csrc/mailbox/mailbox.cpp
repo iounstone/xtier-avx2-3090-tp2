@@ -7,6 +7,7 @@
 #include <cuda.h>
 #include <immintrin.h>
 #include <pthread.h>
+#include <unistd.h>
 #include <sched.h>
 #include "xtier_engine.h"
 #include "xtier_mailbox.h"
@@ -30,7 +31,7 @@
 #include <vector>
 
 namespace {
-constexpr int MAX_SLOT_M=8; // decode tokens per slot (DSpark verify uses 6)
+constexpr int MAX_SLOT_M=24; // decode tokens per slot (DSpark verifies 6 a request: up to four requests in one slot)
 thread_local std::string error;
 // XTIER_ROUTE_TRACE=<file> (research, default off): the dispatcher thread appends one record per CPU
 // decode call: TraceHead (realtime ns at start, wall/gate/down ns, layer = bridge creation order, m, k,
@@ -156,7 +157,7 @@ struct PoolCmd {int32_t layer,in,out,slot;};
 constexpr uint32_t POOL_RING=4096;
 struct PoolLayer {
     Bridge *bridge=nullptr;
-    int layer=0,S=0,E=0,H=0,I=0,group=16;
+    int layer=0,S=0,E=0,H=0,I=0,group=16,wdiv=2;
     bool elastic=false;               // XTIER_CACHE_ELASTIC: S slots of address space, the first `active` mapped
     int base=0;                       // slots mapped for good (the planner's / XTIER_CACHE_SLOTS count)
     std::atomic<int> active{0};       // slots the policy may fill: base + the elastic cache's extra ones
@@ -240,8 +241,8 @@ public:
     void upload(PoolLayer &L,int ram,int slot,char *const *arena,cudaStream_t stream) {
         const size_t H=L.H,I=L.I,IN=I/L.nodes,HN=H/L.nodes;
         // (arena, first row, rows per node, total rows, bytes per row) of each shard tensor, as prefill._shard_layout
-        const size_t lay[6][5]={{0,0,IN,2*I,H/2},{0,I,IN,2*I,H/2},{2,0,IN,2*I,H/L.group},{2,I,IN,2*I,H/L.group},
-                                {1,0,HN,H,I/2},{3,0,HN,H,I/L.group}};
+        const size_t lay[6][5]={{0,0,IN,2*I,H/L.wdiv},{0,I,IN,2*I,H/L.wdiv},{2,0,IN,2*I,H/L.group},{2,I,IN,2*I,H/L.group},
+                                {1,0,HN,H,I/L.wdiv},{3,0,HN,H,I/L.group}};
         for(int node=0;node<L.nodes;node++)for(int j=0;j<6;j++) {
             const size_t *q=lay[j];
             char *dst=arena[q[0]]+size_t(slot)*q[3]*q[4]+(q[1]+node*q[2])*q[4];
@@ -366,7 +367,8 @@ PoolManager &pool_manager(){static PoolManager *m=new PoolManager();return *m;}
 // a flag; the part joins the CPU output before the mailbox answer. The GPUs hold different experts: the first GPU's
 // policy leaves this one's experts alone, and this one's evicts first what the first has taken before.
 // Calls are serial (one dispatcher), so one control block serves every layer. The residency table lives on the host.
-struct G2Control {int32_t rslot[128],list[128],expert[128];float routing[128];};   // then x: BF16 [8, H]
+struct G2Control {int32_t rslot[128],list[128],expert[128];float routing[128];};   // then x: BF16 [MAX_SLOT_M, H]
+// (cache/second.py stages 8 rows of it: with the second GPU backend/method.py keeps the slots at 8 tokens)
 static_assert(sizeof(G2Control)==2048,"cache/second.py CONTROL");
 struct G2Layer {
     PoolLayer *L=nullptr;
@@ -529,9 +531,10 @@ void CUDART_CB execute(void *p) noexcept {
     int active=0;bool holes=false;
     for(int t=0;t<m;t++)if(live(t)){holes|=active!=t;active++;}
     int rc=0;
-    if(active==m)rc=xtier_forward(b->plan,m,k,s->x,s->ids,s->routing,s->out);
+    // xtier_forward_decode: the decode path's forward (XTIER_TAIL_SKIP applies to these calls only)
+    if(active==m)rc=xtier_forward_decode(b->plan,m,k,s->x,s->ids,s->routing,s->out);
     else if(!holes) {
-        if(active)rc=xtier_forward(b->plan,active,k,s->x,s->ids,s->routing,s->out);
+        if(active)rc=xtier_forward_decode(b->plan,active,k,s->x,s->ids,s->routing,s->out);
         std::fill(s->out+size_t(active)*H,s->out+size_t(m)*H,0.f);
     } else {
         s->cx.resize(size_t(m)*H);s->cids.resize(m*k);s->croute.resize(m*k);s->cout.resize(size_t(m)*H);
@@ -541,7 +544,7 @@ void CUDART_CB execute(void *p) noexcept {
             std::copy(s->ids+t*k,s->ids+(t+1)*k,s->cids.data()+n*k);
             std::copy(s->routing+t*k,s->routing+(t+1)*k,s->croute.data()+n*k);n++;
         }
-        rc=xtier_forward(b->plan,n,k,s->cx.data(),s->cids.data(),s->croute.data(),s->cout.data());
+        rc=xtier_forward_decode(b->plan,n,k,s->cx.data(),s->cids.data(),s->croute.data(),s->cout.data());
         n=0;
         for(int t=0;t<m;t++) {
             float *row=s->out+size_t(t)*H;
@@ -553,13 +556,14 @@ void CUDART_CB execute(void *p) noexcept {
     if(rc>=0)xtier_last_timings(b->plan,phases);
     double wall=std::chrono::duration<double,std::micro>(std::chrono::steady_clock::now()-begin).count();
     if(rc<0) {
-        // Graph replays never re-check `failed`; make the NaN output visible in logs.
-        static std::atomic<int> reported{0};
-        if(reported.fetch_add(1)<16)
-            std::fprintf(stderr,"[xtier] CPU forward failed (m=%d k=%d): %s; output set to NaN\n",
-                         s->m,s->k,xtier_last_error());
+        // The step's experts could not be computed (a cold read that failed, say). A CUDA graph replay never looks at a
+        // return code: the model would go on with made-up outputs. Stop, as the row tables and the watchdog do
+        // (2026-11-10 audit R7; before, the output was set to NaN and only the next call outside a graph failed).
+        std::fprintf(stderr,"[xtier] FATAL: CPU forward failed in a decode call (m=%d k=%d): %s; aborting\n",
+                     s->m,s->k,xtier_last_error());
+        std::fflush(stderr);
         b->failed.store(1,std::memory_order_release);
-        std::fill(s->out,s->out+s->m*s->H,std::numeric_limits<float>::quiet_NaN());
+        std::abort();
     }
     if(second)g2_finish(s);
     if(s->shadow) {
@@ -582,7 +586,7 @@ void CUDART_CB execute(void *p) noexcept {
     const bool pool=b->pool.load(std::memory_order_relaxed)!=0;
     if(pool) {
         // distinct experts of the call (original routes; skipped tokens are -1) and how many the GPU served
-        int seen[MAX_SLOT_M*10],n=0,hit=0;
+        int seen[MAX_SLOT_M*16],n=0,hit=0;
         for(int i=0;i<m*k;i++) {
             int e=s->orig[i];if(e<0)continue;
             bool dup=false;for(int j=0;j<n;j++)if(seen[j]==e){dup=true;break;}
@@ -601,6 +605,17 @@ void CUDART_CB execute(void *p) noexcept {
             std::fprintf(stderr,"[xtier] XTier cache: %ld windows, hit %.3f, %.1f distinct experts and %.0f us CPU per layer call; %ld swaps in %ld rounds so far, %ld prompts%s\n",
                          every,win_hit/std::max(win_n,1.0),win_n/std::max(win_calls,1.0),win_wall/std::max(win_calls,1.0),pm.swaps,pm.rounds,pm.prompts,slots);
             win_n=win_hit=win_wall=win_calls=0;
+            // XTIER_TAIL_SKIP (the engine's counts, summed over the layers; their forwards all run on this thread)
+            static double tail_last[3]{};
+            double tail_now[3]{};
+            for(auto &L:pm.layers)if(L&&L->bridge){double t[3]{};xtier_tail_stats(L->bridge->plan,t);for(int j=0;j<3;j++)tail_now[j]+=t[j];}
+            if(tail_now[0]>tail_last[0]) {
+                const double calls=tail_now[0]-tail_last[0],seen=tail_now[1]-tail_last[1],out=tail_now[2]-tail_last[2];
+                static const char *keep=std::getenv("XTIER_TAIL_SKIP");   // K/N (the engine counts only when it is set)
+                std::fprintf(stderr,"[xtier] tail skip %s: %ld windows, %.2f of %.2f CPU experts per layer call left out (%.1f%%)\n",
+                             keep?keep:"?",every,out/calls,seen/calls,100.*out/std::max(seen,1.0));
+                std::copy(tail_now,tail_now+3,tail_last);
+            }
             auto &G=g2_state();
             if(G.device>=0&&G.n>0) {
                 std::fprintf(stderr,"[xtier] second GPU: %.0f%% of calls, %.1f experts, %.0f us launch, %.0f us total, %.0f us waited for after the CPU; cap %d; %ld swaps so far\n",
@@ -619,8 +634,24 @@ void CUDART_CB execute(void *p) noexcept {
 }
 
 Dispatcher::Dispatcher() {
-    int cpu=80;
-    if(const char *v=std::getenv("XTIER_PROBE_DISPATCH_CPU"))cpu=std::stoi(v);
+    int cpu=-1;
+    if(const char *v=std::getenv("XTIER_PROBE_DISPATCH_CPU")) {
+        cpu=std::stoi(v);
+    } else {
+        // Pick the highest CPU allowed by the current affinity mask so <=80-CPU hosts
+        // and restricted containers work out of the box without XTIER_PROBE_DISPATCH_CPU.
+        cpu_set_t allowed;
+        CPU_ZERO(&allowed);
+        if(sched_getaffinity(0,sizeof(allowed),&allowed)==0) {
+            for(int i=CPU_SETSIZE-1;i>=0;--i) {
+                if(CPU_ISSET(i,&allowed)){cpu=i;break;}
+            }
+        }
+        if(cpu<0) {
+            long n=sysconf(_SC_NPROCESSORS_ONLN);
+            cpu=n>0?static_cast<int>(n-1):0;
+        }
+    }
     // The caller's own mask may exclude this CPU (e.g. a pinned scheduler thread);
     // the dispatcher thread sets its affinity itself and reports rejection below.
     if(cpu<0||cpu>=CPU_SETSIZE)throw std::runtime_error("Dispatcher CPU unavailable");
@@ -764,7 +795,7 @@ void *xtier_mailbox_create(void *plan) {
 }
 int xtier_mailbox_prepare(void *bridge,void *stream,int m,int k,int shadow) {
     try {
-        if(!bridge||m<1||m>MAX_SLOT_M||k<1||k>10)throw std::runtime_error("Invalid bridge shape");
+        if(!bridge||m<1||m>MAX_SLOT_M||k<1||k>16)throw std::runtime_error("Invalid bridge shape");
         auto*b=static_cast<Bridge*>(bridge);std::lock_guard<std::mutex> lock(b->slot_mutex);
         b->find(static_cast<cudaStream_t>(stream),m,k,shadow!=0);return 0;
     }catch(const std::exception&e){error=e.what();return -1;}
@@ -772,7 +803,7 @@ int xtier_mailbox_prepare(void *bridge,void *stream,int m,int k,int shadow) {
 int xtier_mailbox_enqueue(void *bridge,void *stream,int m,int k,const void *x,const void *ids,
                        const void *routing,void *output,int shadow) {
     try {
-        if(!bridge||!x||!ids||!routing||!output||m<1||m>MAX_SLOT_M||k<1||k>10)
+        if(!bridge||!x||!ids||!routing||!output||m<1||m>MAX_SLOT_M||k<1||k>16)
             throw std::runtime_error("Invalid enqueue arguments");
         auto*b=static_cast<Bridge*>(bridge);
         if(b->failed.load(std::memory_order_acquire))throw std::runtime_error("Prior CPU callback failed");
@@ -789,7 +820,7 @@ int xtier_mailbox_enqueue(void *bridge,void *stream,int m,int k,const void *x,co
 }
 int xtier_mailbox_slot(void *bridge,void *stream,int m,int k,void **pointers) {
     try {
-        if(!bridge||!pointers||m<1||m>MAX_SLOT_M||k<1||k>10)throw std::runtime_error("Invalid slot query");
+        if(!bridge||!pointers||m<1||m>MAX_SLOT_M||k<1||k>16)throw std::runtime_error("Invalid slot query");
         auto*b=static_cast<Bridge*>(bridge);std::lock_guard<std::mutex> lock(b->slot_mutex);
         auto*s=b->find(static_cast<cudaStream_t>(stream),m,k,false);
         auto *base=static_cast<char*>(s->storage);
@@ -800,7 +831,7 @@ int xtier_mailbox_slot(void *bridge,void *stream,int m,int k,void **pointers) {
 }
 int xtier_mailbox_notify(void *bridge,void *stream,int m,int k) {
     try {
-        if(!bridge||m<1||m>MAX_SLOT_M||k<1||k>10)throw std::runtime_error("Invalid notify arguments");
+        if(!bridge||m<1||m>MAX_SLOT_M||k<1||k>16)throw std::runtime_error("Invalid notify arguments");
         auto*b=static_cast<Bridge*>(bridge);
         if(b->failed.load(std::memory_order_acquire))throw std::runtime_error("Prior CPU callback failed");
         auto st=static_cast<cudaStream_t>(stream);std::lock_guard<std::mutex> lock(b->slot_mutex);
@@ -810,7 +841,7 @@ int xtier_mailbox_notify(void *bridge,void *stream,int m,int k) {
 }
 int xtier_mailbox_slot2(void *bridge,void *stream,int m,int k,void **pointers) {
     try {
-        if(!bridge||!pointers||m<1||m>MAX_SLOT_M||k<1||k>10)throw std::runtime_error("Invalid slot query");
+        if(!bridge||!pointers||m<1||m>MAX_SLOT_M||k<1||k>16)throw std::runtime_error("Invalid slot query");
         auto*b=static_cast<Bridge*>(bridge);std::lock_guard<std::mutex> lock(b->slot_mutex);
         auto*s=b->find(static_cast<cudaStream_t>(stream),m,k,false);
         auto *base=static_cast<char*>(s->storage);
@@ -821,7 +852,7 @@ int xtier_mailbox_slot2(void *bridge,void *stream,int m,int k,void **pointers) {
 }
 int xtier_mailbox_signal(void *bridge,void *stream,int m,int k,int part) {
     try {
-        if(!bridge||m<1||m>MAX_SLOT_M||k<1||k>10||part<1||part>2)throw std::runtime_error("Invalid signal arguments");
+        if(!bridge||m<1||m>MAX_SLOT_M||k<1||k>16||part<1||part>2)throw std::runtime_error("Invalid signal arguments");
         auto*b=static_cast<Bridge*>(bridge);
         if(b->failed.load(std::memory_order_acquire))throw std::runtime_error("Prior CPU callback failed");
         auto st=static_cast<cudaStream_t>(stream);std::lock_guard<std::mutex> lock(b->slot_mutex);
@@ -951,6 +982,11 @@ int xtier_mailbox_pool_attach(void *bridge,int layer,int slots,int active,int ex
         for(int node=0;node<L->nodes;node++) {
             void *ptr[6];size_t bytes[6];
             if(xtier_shard(b->plan,node,ptr,bytes)<0)throw std::runtime_error(xtier_last_error());
+            const size_t weight_width=bytes[0]/(size_t(ram_slots)*(L->I/L->nodes));
+            if(!weight_width || size_t(L->H)%weight_width)throw std::runtime_error("Invalid weight shard width");
+            const int wdiv=L->H/weight_width;
+            if((wdiv!=1&&wdiv!=2)||(node&&wdiv!=L->wdiv))throw std::runtime_error("Invalid weight width");
+            L->wdiv=wdiv;
             const size_t scale_width=bytes[2]/(size_t(ram_slots)*(L->I/L->nodes));
             if(!scale_width || size_t(L->H)%scale_width)throw std::runtime_error("Invalid scale shard width");
             const int group=L->H/scale_width;

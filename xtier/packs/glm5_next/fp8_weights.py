@@ -22,9 +22,11 @@ import torch
 import triton
 import triton.language as tl
 
+from xtier.arch import e4m3_f32
+
 logger = logging.getLogger(__name__)
 GROUP = 128
-MAX_M = 16
+MAX_M = 32
 INCLUDE = r'[.](self_attn|mlp)[.]|eh_proj'
 EXCLUDE = r'(fused_qkv_a_proj|kv_b_proj|shared_experts|[.]gate$|visual|vision|weights_proj)'
 
@@ -54,10 +56,10 @@ def _w8_fused(X, W, S, P, CNT, BIAS, Y, M, N, K, SPAN, NG, SLICES: tl.constexpr,
         ks = k0 + kk + tl.arange(0, BK)
         kmask = ks < K
         x = tl.load(X + rows[:, None] * K + ks[None, :], mask=(rows[:, None] < M) & kmask[None, :], other=0.0)
-        w = tl.load(W + cols[:, None] * K + ks[None, :], mask=cmask[:, None] & kmask[None, :], other=0.0)
+        w = tl.load(W + cols[:, None] * K + ks[None, :], mask=cmask[:, None] & kmask[None, :], other=0)
         # the last slice may extend past K: its group scale is masked too
         s = tl.load(S + cols * NG + (k0 + kk) // 128, mask=cmask & (k0 + kk < K), other=0.0)
-        wb = (w.to(tl.float32) * s[:, None]).to(tl.bfloat16)
+        wb = (e4m3_f32(w) * s[:, None]).to(tl.bfloat16)
         acc = tl.dot(x, tl.trans(wb), acc)
     omask = (rows[:, None] < M) & cmask[None, :]
     if SLICES == 1:
@@ -83,22 +85,26 @@ def _w8_fused(X, W, S, P, CNT, BIAS, Y, M, N, K, SPAN, NG, SLICES: tl.constexpr,
 @triton.jit
 def _w8_dequant(W, S, D, N, K, NG, BN: tl.constexpr, BK: tl.constexpr):
     rows = tl.program_id(0) * BN + tl.arange(0, BN)
+    rows64 = rows.to(tl.int64)
     ks = tl.program_id(1) * BK + tl.arange(0, BK)
     mask = (rows[:, None] < N) & (ks[None, :] < K)
-    w = tl.load(W + rows[:, None] * K + ks[None, :], mask=mask, other=0.0)
-    s = tl.load(S + rows * NG + (tl.program_id(1) * BK) // 128, mask=rows < N, other=0.0)
-    tl.store(D + rows[:, None] * K + ks[None, :], (w.to(tl.float32) * s[:, None]).to(tl.bfloat16), mask=mask)
+    w = tl.load(W + rows64[:, None] * K + ks[None, :], mask=mask, other=0)
+    s = tl.load(S + rows64 * NG + (tl.program_id(1) * BK) // 128, mask=rows < N, other=0.0)
+    tl.store(D + rows64[:, None] * K + ks[None, :], (e4m3_f32(w) * s[:, None]).to(tl.bfloat16), mask=mask)
 
 
 @triton.jit
-def _act_quant_fp8(X, Q, S, M, K, NG, BK: tl.constexpr):
-    r = tl.program_id(0)
-    g = tl.program_id(1)
+def _act_quant_fp8(X, Q, S, M, K, NG, ROWS_PER_CTA: tl.constexpr, BK: tl.constexpr):
+    r0 = tl.program_id(0).to(tl.int64) * ROWS_PER_CTA
+    g = tl.program_id(1).to(tl.int64)
+    rs = r0 + tl.arange(0, ROWS_PER_CTA)
     ks = g * BK + tl.arange(0, BK)
-    x = tl.load(X + r * K + ks, mask=ks < K, other=0.0).to(tl.float32)
-    s = tl.maximum(tl.max(tl.abs(x), 0) / 448.0, 1e-12)
-    tl.store(Q + r * K + ks, (x / s).to(tl.float8e4nv), mask=ks < K)
-    tl.store(S + r * NG + g, s)
+    rm = rs < M
+    mask = rm[:, None] & (ks[None, :] < K)
+    x = tl.load(X + rs[:, None] * K + ks[None, :], mask=mask, other=0.0).to(tl.float32)
+    s = tl.maximum(tl.max(tl.abs(x), axis=1) / 448.0, 1e-12)
+    tl.store(Q + rs[:, None] * K + ks[None, :], (x / s[:, None]).to(tl.float8e4nv), mask=mask)
+    tl.store(S + rs * NG + g, s, mask=rm)
 
 
 @triton.jit
@@ -114,15 +120,17 @@ def _w8a8_gemm(A, SA, B, SB, C, M, N, K, NG, BM: tl.constexpr, BN: tl.constexpr,
     pn = (pid % (GROUP_M * num_n)) // gsize
     rm = pm * BM + tl.arange(0, BM)
     rn = pn * BN + tl.arange(0, BN)
+    rm64 = rm.to(tl.int64)
+    rn64 = rn.to(tl.int64)
     acc = tl.zeros((BM, BN), dtype=tl.float32)
     for g in range(0, NG):
         ks = g * BK + tl.arange(0, BK)
-        a = tl.load(A + rm[:, None] * K + ks[None, :], mask=rm[:, None] < M, other=0.0)
-        b = tl.load(B + rn[:, None] * K + ks[None, :], mask=rn[:, None] < N, other=0.0)
-        sa = tl.load(SA + rm * NG + g, mask=rm < M, other=0.0)
-        sb = tl.load(SB + rn * NG + g, mask=rn < N, other=0.0)
+        a = tl.load(A + rm64[:, None] * K + ks[None, :], mask=rm[:, None] < M, other=0.0)
+        b = tl.load(B + rn64[:, None] * K + ks[None, :], mask=rn[:, None] < N, other=0.0)
+        sa = tl.load(SA + rm64 * NG + g, mask=rm < M, other=0.0)
+        sb = tl.load(SB + rn64 * NG + g, mask=rn < N, other=0.0)
         acc += tl.dot(a, tl.trans(b)) * (sa[:, None] * sb[None, :])
-    tl.store(C + rm[:, None] * N + rn[None, :], acc.to(tl.bfloat16), mask=(rm[:, None] < M) & (rn[None, :] < N))
+    tl.store(C + rm64[:, None] * N + rn64[None, :], acc.to(tl.bfloat16), mask=(rm[:, None] < M) & (rn[None, :] < N))
 
 
 def _split(n, k):
@@ -134,7 +142,12 @@ def _split(n, k):
 # (N, K) -> (BN, warps, stages) of _w8_fused on the RTX PRO 5000 (M = 5, cold L2; the GLM-5.3 pipeline's
 # bench/w8_tune.py); other shapes: BN of _split, 4 warps, 3 stages.
 _W8_CFG = {(4096, 8192): (64, 4, 2), (16384, 1536): (64, 4, 2), (4096, 16384): (64, 4, 2), (4096, 1536): (32, 4, 2),
-           (4096, 12288): (64, 4, 2), (4096, 4096): (128, 8, 2), (4096, 2048): (32, 4, 2)}
+           (4096, 12288): (64, 4, 2), (4096, 4096): (128, 8, 2), (4096, 2048): (32, 4, 2),
+           # Hunyuan-4-Flash (o_proj, linear_gate, q_b_proj)
+           (3072, 16384): (64, 4, 2), (16384, 3072): (64, 4, 2),
+           (3072, 8192): (64, 4, 4), (8192, 3072): (64, 4, 3),
+           (16384, 1024): (64, 4, 3), (8192, 1024): (128, 8, 2),
+           (18432, 3072): (64, 4, 3), (3072, 9216): (64, 4, 4)}
 
 
 def gemm_w8(x, q, s, bias=None, cnt=None):
@@ -148,10 +161,11 @@ def gemm_w8(x, q, s, bias=None, cnt=None):
     bn, warps, stages = _W8_CFG.get((n, k), (block_n, 4, 3))
     if cnt is None or cnt.numel() < triton.cdiv(n, bn):
         cnt = torch.zeros(triton.cdiv(n, bn), dtype=torch.int32, device=x.device)
-    part = torch.empty((slices, MAX_M, n), device=x.device, dtype=torch.float32) if slices > 1 else x
+    bm = 16 if m <= 16 else 32
+    part = torch.empty((slices, bm, n), device=x.device, dtype=torch.float32) if slices > 1 else x
     y = torch.empty((m, n), device=x.device, dtype=torch.bfloat16)
-    _w8_fused[(triton.cdiv(n, bn), slices)](x, q, s, part, cnt, bias if bias is not None else x, y, m, n, k, span,
-                                            k // GROUP, slices, MAX_M, bn, block_k, bias is not None,
+    _w8_fused[(triton.cdiv(n, bn), slices)](x, q.view(torch.uint8), s, part, cnt, bias if bias is not None else x, y, m, n, k, span,
+                                            k // GROUP, slices, bm, bn, block_k, bias is not None,
                                             num_warps=warps, num_stages=stages)
     return y
 
@@ -159,17 +173,27 @@ def gemm_w8(x, q, s, bias=None, cnt=None):
 def dequant(q, s):
     n, k = q.shape
     d = torch.empty((n, k), device=q.device, dtype=torch.bfloat16)
-    _w8_dequant[(triton.cdiv(n, 32), triton.cdiv(k, 128))](q, s, d, n, k, k // GROUP, 32, 128)
+    _w8_dequant[(triton.cdiv(n, 32), triton.cdiv(k, 128))](q.view(torch.uint8), s, d, n, k, k // GROUP, 32, 128)
     return d
 
 
-def gemm_w8a8(x, q, s, bias=None, bm=128, bn=128, warps=8, stages=3):
+_W8A8_STAGES = {}
+
+
+def gemm_w8a8(x, q, s, bias=None, bm=128, bn=128, warps=8, stages=None):
     """x [M, K] BF16 (prefill), q FP8 [N, K], s FP32 [N, K / 128] -> [M, N] BF16."""
     m, k = x.shape
     n, ng = q.shape[0], k // GROUP
     xq = torch.empty((m, k), device=x.device, dtype=torch.float8_e4m3fn)
     xs = torch.empty((m, ng), device=x.device, dtype=torch.float32)
-    _act_quant_fp8[(m, ng)](x, xq, xs, m, k, ng, GROUP)
+    rows_per_cta = 8 if m >= 64 else 1
+    _act_quant_fp8[(triton.cdiv(m, rows_per_cta), ng)](x, xq, xs, m, k, ng, rows_per_cta, GROUP, num_warps=4)
+    if stages is None:
+        dev_idx = x.device.index
+        stages = _W8A8_STAGES.get(dev_idx)
+        if stages is None:
+            stages = 4 if torch.cuda.get_device_capability(x.device)[0] >= 12 else 3
+            _W8A8_STAGES[dev_idx] = stages
     y = torch.empty((m, n), device=x.device, dtype=torch.bfloat16)
     _w8a8_gemm[(triton.cdiv(m, bm) * triton.cdiv(n, bn),)](xq, xs, q, s, y, m, n, k, ng, bm, bn, GROUP, 8,
                                                           num_warps=warps, num_stages=stages)
@@ -215,7 +239,7 @@ def quantize_model(model):
         layer.weight = torch.nn.Parameter(q, requires_grad=False)
         layer._xtier_fp8_scale = sc
         layer._xtier_w8_cnt = torch.zeros(triton.cdiv(q.shape[0], 32), dtype=torch.int32, device=q.device)
-        layer._xtier_w8a8 = bool(w8a8 is not None and w8a8.search(name))
+        layer._xtier_w8a8 = bool(w8a8 is not None and w8a8.search(name) and torch.cuda.get_device_capability(q.device) >= (8, 9))
         w8a8_layers += layer._xtier_w8a8
         bf16_bytes += w.numel() * 2
         fp8_bytes += q.numel() + sc.numel() * 4

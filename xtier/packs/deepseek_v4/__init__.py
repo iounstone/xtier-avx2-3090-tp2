@@ -28,8 +28,15 @@
   at decode sizes (on the RTX PRO 5000 63 ms of a 68 ms decode step). Files of this directory win over SGLang's own.
 - MXFP8 dense GEMMs at decode sizes on b12x: with --fp8-gemm-backend flashinfer_cutlass SGLang serves the
   32 x 32 block FP8 projections as MXFP8 on FlashInfer CUTLASS (on auto it keeps the Triton block kernel, which on
-  SM120 has no split-K); calls of XTIER_MXFP8_B12X_ROWS rows (default 1, 4, 6: decode and DSpark verify widths,
-  as the 1017 pipeline's verify6 fast path) take FlashInfer's b12x small-M kernels instead.
+  SM120 has no split-K); calls of XTIER_MXFP8_B12X_ROWS rows (counts and ranges, comma separated) take FlashInfer's
+  b12x small-M kernels instead. Default 1-24: the widths of the decode graphs of up to four requests (plain decode;
+  with DSpark the draft's block of 5 rows and the verify's 6 rows a request) and every count between them. For the
+  same weights on the RTX PRO 5000 a projection takes 125-159 us on CUTLASS and 39-41 us on b12x, the outputs bitwise
+  equal at every count from 1 to 32 (tests/ds_mxfp8_rows_check.py). The setting grew with what was measured: 1, 4
+  and 6 in the 1017 pipeline's verify6 fast path and here until 2026-11-11; then the draft's 5 rows and two requests'
+  10 and 12 (a decode step -0.8 ms, a step of two requests with static verification 52.3 -> 44.0 ms;
+  docs/reports/2026-11-11-decode-step.md); the range since 2026-11-12, when the server went to four running requests
+  (15, 18, 20 and 24 rows; docs/reports/2026-11-12-ds-four-requests.md).
 - Attention wo_a at decode sizes on a Triton grouped einsum, the target's weights in the checkpoint's FP8
   (``XTIER_DS_WO_A``, default on; the 1017 pipeline's LKQMOE_DS41_WO_A_TRITON / _FP8): SGLang dequantizes the 32 x 32
   block FP8 wo_a to BF16 and cuBLAS runs the einsum on an SM80 WMMA kernel, 71-75 us per layer at the DSpark
@@ -54,13 +61,14 @@
 - Decoder replay tail without graphs: with --enable-decoder-swa-bounded-replay SGLang runs the late layers of a
   prefill from row-bucket CUDA graphs captured while serving (up to SGLANG_DSV4_DECODER_TAIL_GRAPH_MAX_ROWS = 2048
   rows). Their MoE calls of hundreds to thousands of rows cannot go through XTier's capturable decode path (mailbox
-  slots of 8 tokens), so the tail runs eagerly on XTier's prefill paths; the replay itself is unchanged.
+  slots of at most 16 tokens), so the tail runs eagerly on XTier's prefill paths; the replay itself is unchanged.
 """
 
 import functools
 import json
 import logging
 import os
+import threading
 from pathlib import Path
 
 import torch
@@ -69,19 +77,29 @@ logger = logging.getLogger(__name__)
 ENGRAM = 'sglang.srt.layers.engram.EngramEmbedding'
 ENGRAM_LAYER = 'sglang.srt.layers.engram.Engram'
 HASHER = 'sglang.srt.layers.engram.EngramHasher'
+FORWARD_BATCH_INIT = 'sglang.srt.model_executor.forward_batch_info.ForwardBatch.init_new'
+TAIL_LAYOUT = 'sglang.srt.layers.attention.deepseek_v4_backend.late_layer_tail_layout'
 DSPARK_DRAFT = 'sglang.srt.models.deepseek_v4_dspark.DeepseekV4ForCausalLMDSpark'
 DRAFT_PROJECT = 'sglang.srt.models.dspark.project_through_lm_head'
-INDEXER = 'sglang.srt.layers.attention.dsv4.v41_indexer.make_candidate_indexer'
 FP8_CONFIGS = 'sglang.kernels.ops.gemm.fp8_kernel.get_w8a8_block_fp8_configs'
 REPLAY_TAIL = 'sglang.srt.models.deepseek_v4_replay_tail.DecoderReplayTail.maybe_create'
 MXFP8_LINEAR = 'sglang.srt.layers.quantization.fp8_utils.flashinfer_mxfp8_blockscaled_linear'
-FLASH_MLA = 'sgl_kernel.flash_mla.flash_mla_with_kvcache'
+MOE_FORWARD_NORMAL = 'sglang.srt.models.deepseek_v2.DeepseekV2MoE.forward_normal'
+FLASH_MLA = 'sglang.kernels.ops.attention.flash_mla_interface.flash_mla_with_kvcache'
 SPARSE_PREFILL = 'sglang.srt.layers.attention.deepseek_v4_backend.DeepseekV4AttnBackend._use_sparse_prefill'
 FP8_CONFIG_DIR = Path(__file__).with_name('fp8_configs')
 ENGRAM_LAYERS = 2   # DeepSeek V4.1 Flash has two Engram layers (1 and 14); the cache budget is split over them
 ROW_BYTES, SCALE_BYTES, BLOCK = 256, 8, 32   # an FP8 E4M3 row of 256 with one E8M0 scale per 32
 FP8_MAX = 448.0
 _prefetching = {}   # Engram layer's hash index -> (its EngramEmbedding on the row table, side stream); one target model
+_next_chunk_windows = [None]
+_last_hasher = [None]
+_swa_tail_override = [None]
+_swa_skip_tail_layers = [False]
+_lookahead_lock = threading.Lock()
+_lookahead_cv = threading.Condition(_lookahead_lock)
+_lookahead_job = [None]
+_lookahead_started = [False]
 
 
 def model_dir():
@@ -135,15 +153,18 @@ def _check_rows(self, param, loaded_weight):
                          f'{self._xtier_rows.rows}')
 
 
-def _init(original, self, num_embeddings, dim, layer_id, column_bounds, *args, **kwargs):
+def _init(original, self, num_embeddings, dim, layer_id, column_bounds, *args, mxfp4=False, **kwargs):
     from sglang.srt.arg_groups import engram_config   # its EngramLookup, not this module's
     from sglang.srt.layers.engram import resolve_engram_config, shard_range
     from sglang.srt.runtime_context import get_parallel
 
     if dim != ROW_BYTES:
         raise ValueError(f'xtier: Engram rows on NVMe hold {ROW_BYTES} FP8 values, not {dim}')
+    if mxfp4:   # quantization_config.engram_embed_quant = 'mxfp4' (SGLang reads such tables since 27bc1a0)
+        raise ValueError('xtier: Engram rows on NVMe hold FP8 rows; this checkpoint stores its Engram tables in MXFP4')
     torch.nn.Module.__init__(self)
     self.dim = dim
+    self.mxfp4, self.row_bytes = False, dim   # the FP8 table: a byte a value
     self.tp_size = get_parallel().tp_size
     self.row_start, row_end = shard_range(num_embeddings, column_bounds, get_parallel().tp_rank, self.tp_size)
     self.rows = row_end - self.row_start
@@ -184,12 +205,112 @@ def _engram_layer_init(result, self, *args, **kwargs):
     return result
 
 
+def _lookahead_loop():
+    while True:
+        with _lookahead_cv:
+            while _lookahead_job[0] is None:
+                _lookahead_cv.wait()
+            job = _lookahead_job[0]
+            _lookahead_job[0] = None
+        try:
+            windows, hasher = job
+            n = int(hasher.max_ngram_size)
+            shifts = torch.arange(n, dtype=torch.int64)
+            for seg_ids, lo0, start, end in windows:
+                lo = max(0, start - (n - 1))
+                sub = seg_ids[lo - lo0:]
+                pad_left = (n - 1) - (start - lo)
+                padded = ([0] * pad_left + list(sub)) if pad_left > 0 else list(sub)
+                seg = torch.tensor(padded, dtype=torch.int64)
+                tokens = seg.unfold(0, n, 1).flip(-1)
+                pos = torch.arange(start, end, dtype=torch.int64)
+                blocked = pos.unsqueeze(-1) < shifts
+                hash_ids, _ = hasher.hash_windows(tokens, blocked)
+                for index, (embedding, _) in sorted(_prefetching.items()):
+                    if index < hash_ids.shape[1]:
+                        embedding._xtier_rows.prefetch(hash_ids[:, index])
+        except Exception as exc:
+            logger.debug('xtier: Engram cross-chunk lookahead skipped: %s', exc)
+
+
+def _submit_lookahead(windows, hasher):
+    with _lookahead_cv:
+        if not _lookahead_started[0]:
+            t = threading.Thread(target=_lookahead_loop, name='xtier-engram-lookahead', daemon=True)
+            t.start()
+            _lookahead_started[0] = True
+        _lookahead_job[0] = (windows, hasher)
+        _lookahead_cv.notify()
+
+
+def _on_forward_batch_init(ret, cls, batch, model_runner=None, *args, **kwargs):
+    from xtier.backend import prefill as _backend_prefill
+    _next_chunk_windows[0] = None
+    _swa_tail_override[0] = None
+    _swa_skip_tail_layers[0] = False
+    _backend_prefill.set_more_chunks(False)
+    if not batch.forward_mode.is_extend_without_speculative():
+        return ret
+    reqs = getattr(batch, 'reqs', None)
+    finals = getattr(ret, 'extend_is_final_cpu', None)
+    if not reqs or not finals:
+        return ret
+    if not getattr(model_runner, 'is_draft_worker', False) and not all(finals):
+        _backend_prefill.set_more_chunks(True)
+    decoding_ids = {id(r) for r in (getattr(batch, 'decoding_reqs', None) or ())}
+    if _prefetching and os.environ.get('XTIER_ENGRAM_LOOKAHEAD', '1') != '0':
+        extend_lens = getattr(batch, 'extend_lens', None) or getattr(ret, 'extend_seq_lens_cpu', None) or ()
+        budget_left = max(int(sum(extend_lens)), 4096)
+        windows = []
+        for req, is_final in zip(reqs, finals):
+            if budget_left <= 0 or is_final or id(req) in decoding_ids:
+                continue
+            full = getattr(req, 'full_untruncated_fill_ids', None)
+            start = getattr(req, 'extend_end', None)
+            if not full or start is None or start >= len(full):
+                continue
+            end = min(len(full), start + budget_left)
+            if end > start:
+                lo0 = max(0, start - 8)
+                windows.append((tuple(full[lo0:end]), lo0, start, end))
+                budget_left -= (end - start)
+        if windows:
+            _next_chunk_windows[0] = windows
+    swa_mode = os.environ.get('XTIER_DS_SKIP_INTERMEDIATE_SWA_REPLAY', 'auto')
+    if (swa_mode in ('1', 'auto') and not getattr(batch, 'return_logprob', False)
+            and len(reqs) == 1 and not finals[0]):
+        req0 = reqs[0]
+        if id(req0) not in decoding_ids:
+            full0 = getattr(req0, 'full_untruncated_fill_ids', None)
+            end0 = getattr(req0, 'extend_end', None)
+            if full0 and end0 is not None and end0 < len(full0):
+                rem = len(full0) - end0
+                if rem > 0:
+                    _swa_tail_override[0] = max(1, 128 - rem)
+                    if rem >= 128 and os.environ.get('XTIER_DS_SKIP_INTERMEDIATE_TAIL_LAYERS', '1') != '0':
+                        _swa_skip_tail_layers[0] = True
+    return ret
+
+
+def _late_layer_tail_layout(original, *args, **kwargs):
+    override = _swa_tail_override[0]
+    whole = kwargs.get('whole_extend')
+    if (override is not None and not (whole is not None and any(whole))
+            and 'tail_len' in kwargs and override < kwargs['tail_len']):
+        kwargs = dict(kwargs, tail_len=override)
+    return original(*args, **kwargs)
+
+
 def _prefetch(hash_ids, self, input_ids, *args, **kwargs):
     """After ``EngramHasher.forward`` (hash ids [T, Engram layers, hash columns]): every Engram layer's lookup starts
     on its side stream. The ids are made contiguous and the output allocated on the current stream, and both stay
     referenced until the layer has waited for the lookup."""
     if not _prefetching or hash_ids.dim() != 3 or hash_ids.shape[0] == 0 or not hash_ids.is_cuda:
         return hash_ids
+    if _next_chunk_windows[0] is not None:
+        if getattr(self, '_cpu_hash_params', None) is None:
+            self._cpu_hash_params = tuple(t.cpu() for t in (self.token_map, self.multipliers, self.primes, self.offsets))
+        _last_hasher[0] = self
     main = torch.cuda.current_stream()
     for index, (embedding, side) in _prefetching.items():
         if index >= hash_ids.shape[1]:
@@ -208,13 +329,25 @@ def _prefetch(hash_ids, self, input_ids, *args, **kwargs):
 
 def _owned_rows(self, indices):
     prefetched = getattr(self, '_xtier_prefetched', None)
+    done = None
+    hit_out = None
     if prefetched is not None:
         self._xtier_prefetched = None
         key, out, done, _ = prefetched
         torch.cuda.current_stream().wait_event(done)   # also orders an inline lookup after it (shared staging)
         if key == _view_key(indices):
-            return out
-    return self._xtier_lookup(indices)
+            hit_out = out
+    out_rows = hit_out if hit_out is not None else self._xtier_lookup(indices)
+    if (_next_chunk_windows[0] is not None and _last_hasher[0] is not None
+            and _prefetching and not torch.cuda.is_current_stream_capturing()):
+        last_embed = _prefetching[max(_prefetching)][0]
+        if self is last_embed:
+            windows, hasher = _next_chunk_windows[0], _last_hasher[0]
+            _next_chunk_windows[0] = None
+            if done is not None:
+                done.synchronize()
+            _submit_lookahead(windows, hasher)
+    return out_rows
 
 
 def _quantize_lm_head(lm_head):
@@ -254,22 +387,6 @@ def _draft_project(original, hidden, lm_head):
     return out.view(*hidden.shape[:-1], qweight.shape[0])
 
 
-def _make_candidate_indexer(original, *args, **kwargs):
-    from sglang.srt.layers.deep_gemm_wrapper.configurer import DEEPGEMM_PAGED_SPARSE_MQA_LOGITS
-
-    if (DEEPGEMM_PAGED_SPARSE_MQA_LOGITS or torch.cuda.get_device_capability()[0] != 12
-            or kwargs.get('candidate_topk_blocks', 1) <= 0):
-        return original(*args, **kwargs)
-    from sglang.srt.layers.attention.dsv4 import v41_indexer
-    from sglang.srt.layers.attention.dsv4.v41_indexer.dense_blocks import DenseBlocksBackend
-
-    dense = DenseBlocksBackend(token_to_kv_pool=kwargs['token_to_kv_pool'], req_to_token=kwargs['req_to_token'],
-                               candidate_topk_blocks=kwargs['candidate_topk_blocks'],
-                               candidate_block_size=kwargs['candidate_block_size'],
-                               use_deep_gemm_prefill=v41_indexer._use_deep_gemm_prefill())
-    return dense, dense
-
-
 @functools.lru_cache
 def _tuned(N, K, block_n, block_k):
     device = torch.cuda.get_device_name().replace(' ', '_')
@@ -291,12 +408,59 @@ def _fp8_configs(original, N, K, block_n, block_k):
     return original(N, K, block_n, block_k)
 
 
+class _IntermediateSkipReplayTail:
+    """Skips L20..39 tail layers on non-final prefill chunks where >=128 tokens remain in future chunks:
+    SGLang has already executed L20's write_tail_source_kv on all chunk rows before invoking run(), and no token in
+    this chunk falls within the final chunk's 128-token SWA floor or produces final logits / DSpark draft inputs."""
+
+    def __init__(self, model):
+        self._model = model
+        self._tail_start = model.late_layer_start + (1 if getattr(model, 'tail_writes_source_kv', False) else 0)
+
+    def breaks_out_of_prefill_graph(self, tail, *, num_tokens):
+        return False
+
+    def plan(self, tail, *, forward_batch, num_tokens, tail_in_graph):
+        if (not _swa_skip_tail_layers[0]
+                or tail is None
+                or tail_in_graph
+                or tail.positions.shape[0] != 1
+                or getattr(tail, 'cp_metadata', None) is not None):
+            return False, None
+        from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
+        from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
+        from sglang.srt.runtime_context import get_parallel
+        if (get_is_capture_mode()
+                or get_parallel().attn_dp_size > 1
+                or get_global_expert_distribution_recorder().recording):
+            return False, None
+        return True, None
+
+    def run(self, *, state, positions, input_ids, input_ids_global, forward_batch, capture_dspark,
+            dp_rows=None, out_rows=None):
+        _swa_skip_tail_layers[0] = False
+        model = self._model
+        hc_cfg = model.layers[model.end_layer - 1].hc_cfg
+        state = state.materialized(hc_cfg)
+        aux = []
+        if capture_dspark:
+            cap_ids = getattr(model, 'dspark_layers_to_capture', None) or ()
+            n_cap = sum(1 for i in range(self._tail_start, model.end_layer) if i in cap_ids)
+            if n_cap:
+                base_h = state.residual[:, 0].contiguous() if state.residual.dim() == 3 else state.residual.contiguous()
+                aux = [base_h] * n_cap
+        return state.residual, state.pre, aux
+
+
 def _replay_tail(original, cls, model, *args, **kwargs):
     from xtier import config
     if config.enabled():
-        logger.info('xtier: DeepSeek V4.1 decoder replay tail runs eagerly (no row-bucket graphs: their MoE calls of up '
-                    'to %s rows cannot be captured through XTier)',
-                    os.environ.get('SGLANG_DSV4_DECODER_TAIL_GRAPH_MAX_ROWS', '2048'))
+        logger.info('xtier: DeepSeek V4.1 decoder replay tail runs eagerly (intermediate chunks with >=128 remaining '
+                    'tokens skip L20..39 after L20 source KV write)')
+        if (getattr(model, 'tail_writes_source_kv', False)
+                and getattr(model, 'late_layer_start', None) is not None
+                and os.environ.get('XTIER_DS_SKIP_INTERMEDIATE_TAIL_LAYERS', '1') != '0'):
+            return _IntermediateSkipReplayTail(model)
         return None
     return original(cls, model, *args, **kwargs)
 
@@ -305,25 +469,160 @@ def _replay_tail(original, cls, model, *args, **kwargs):
 def _b12x_rows():
     if torch.cuda.get_device_capability()[0] != 12:
         return frozenset()
-    return frozenset(int(r) for r in os.environ.get('XTIER_MXFP8_B12X_ROWS', '1,4,6').split(',') if r.strip())
+    rows = set()
+    for part in os.environ.get('XTIER_MXFP8_B12X_ROWS', '1-32').split(','):   # counts and ranges: 5,10-12
+        first, _, last = part.strip().partition('-')
+        if first:
+            rows.update(range(int(first), int(last or first) + 1))
+    return frozenset(rows)
+
+
+_fast_mxfp8_state = [None]   # lazily initialized (raw_quant, sf_128x4, runner, gemm_cache, plan_fn, alpha_fn)
+_b12x_plan_memo = {}         # (m, n, k, dev_idx) -> (compiled_gemm, alpha_for_launch) or None
+
+
+def _init_fast_mxfp8():
+    st = _fast_mxfp8_state[0]
+    if st is not None:
+        return st
+    try:
+        from flashinfer import SfLayout
+        from flashinfer.gemm import gemm_base
+        from flashinfer.quantization import fp8_quantization as fq
+        raw_q = fq.get_mxfp8_quantization_sm100_module().mxfp8_quantize_sm100
+        runner = gemm_base._b12x_gemm_mxfp8_runner(12, 0, True, torch.bfloat16)
+        kcache = getattr(gemm_base, '_B12X_MM_MXFP8_KERNEL_CACHE', None)
+        plan_fn = getattr(gemm_base, '_default_dense_plan', None)
+        alpha_fn = getattr(gemm_base, '_prepare_alpha_for_launch', None)
+        st = (raw_q, SfLayout.layout_128x4, runner, kcache, plan_fn, alpha_fn)
+    except Exception as exc:
+        logger.debug('xtier: SM120 fast MXFP8 eager dispatch unavailable: %s', exc)
+        st = False
+    _fast_mxfp8_state[0] = st
+    return st
+
+
+def _moe_forward_normal_hook(original, self, hidden_states, *args, **kwargs):
+    from xtier.backend import prefill as _bp
+    if (not torch.cuda.is_current_stream_capturing()
+            and isinstance(hidden_states, torch.Tensor) and hidden_states.is_cuda
+            and hidden_states.dim() == 2 and hidden_states.shape[0] >= 640
+            and os.environ.get('XTIER_DS_MXFP8_REUSE_QUANT', '1') != '0'):
+        _bp._moe_prequant_want[0] = hidden_states.data_ptr()
+        _bp._moe_prequant_slot[0] = None
+        try:
+            return original(self, hidden_states, *args, **kwargs)
+        finally:
+            _bp._moe_prequant_want[0] = None
+            _bp._moe_prequant_slot[0] = None
+    return original(self, hidden_states, *args, **kwargs)
 
 
 def _mxfp8_linear(original, input, *args, **kwargs):
-    if kwargs.get('backend', 'cutlass') == 'cutlass' and input.numel() // input.shape[-1] in _b12x_rows():
+    rows = input.numel() // input.shape[-1]
+    if kwargs.get('backend', 'cutlass') == 'cutlass' and rows in _b12x_rows():
         kwargs['backend'] = 'b12x'
+    if (len(args) >= 2 and isinstance(input, torch.Tensor) and input.is_cuda
+            and not torch.cuda.is_current_stream_capturing()
+            and not torch._dynamo.is_compiling()
+            and os.environ.get('XTIER_DS_MXFP8_FAST_EAGER', '1') != '0'
+            and torch.cuda.get_device_capability(input.device) == (12, 0)):
+        from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+        if not is_batch_invariant_mode_enabled():
+            weight, weight_scale = args[0], args[1]
+            input_scale = args[2] if len(args) > 2 else kwargs.get('input_scale')
+            bias = args[3] if len(args) > 3 else kwargs.get('bias')
+            output_dtype = args[4] if len(args) > 4 else kwargs.get('output_dtype')
+            backend = args[5] if len(args) > 5 else kwargs.get('backend', 'cutlass')
+            if (input.is_contiguous() and weight.is_cuda and weight.is_contiguous()
+                    and weight.dtype == torch.float8_e4m3fn):
+                k = input.shape[-1]
+                n, k_w = weight.shape
+                if k == k_w and k % 32 == 0:
+                    st = _init_fast_mxfp8()
+                    if st:
+                        raw_q, sf_128x4, runner, kcache, plan_fn, alpha_fn = st
+                        input_2d = input.view(-1, k)
+                        out_dtype = output_dtype or (
+                            input_2d.dtype if input_2d.dtype in (torch.float16, torch.bfloat16, torch.float32)
+                            else torch.bfloat16
+                        )
+                        q_input, x_scale_u8 = None, None
+                        if input_scale is not None:
+                            q_input, x_scale_u8 = input_2d, input_scale
+                        else:
+                            from xtier.backend import prefill as _bp
+                            slot = _bp._moe_prequant_slot[0]
+                            if slot is not None:
+                                ptr, shp, strm, c_xq, c_xs = slot
+                                if (ptr == input_2d.data_ptr() and shp == tuple(input_2d.shape)
+                                        and strm == torch.cuda.current_stream(input.device).cuda_stream):
+                                    q_input, x_scale_u8 = c_xq, c_xs
+                                    _bp._moe_prequant_slot[0] = None
+                            if q_input is None and input_2d.dtype in (torch.bfloat16, torch.float16):
+                                q_input, x_scale_u8 = raw_q(input_2d, sf_128x4, 32, True)
+                        if q_input is not None:
+                            if backend == 'b12x' and k % 128 == 0 and out_dtype == torch.bfloat16 and weight_scale.ndim == 1:
+                                out = torch.empty((rows, n), device=input.device, dtype=out_dtype)
+                                dev_idx = input.device.index or 0
+                                pkey = (rows if rows <= 1024 else -1, n, k, dev_idx)
+                                entry = _b12x_plan_memo.get(pkey)
+                                if entry is None and rows <= 1024 and kcache is not None and plan_fn is not None and alpha_fn is not None:
+                                    runner(inputs=[q_input, weight.t(), x_scale_u8, weight_scale, out_dtype, out, None], tactic=-1)
+                                    plan = plan_fn(rows, n, k, input.device)
+                                    ckey = (32, plan.mma_tiler_mn, (1, 1), plan.swap_ab, False, 'sm120', None, True, out_dtype)
+                                    hit = kcache.get(ckey)
+                                    if hit is not None:
+                                        entry = _b12x_plan_memo[pkey] = (hit[0], alpha_fn(None, input.device))
+                                    if bias is not None:
+                                        out += bias
+                                    return out.view(*input.shape[:-1], n)
+                                if entry is not None:
+                                    c_gemm, alpha = entry
+                                    c_gemm(q_input, weight, out, (rows + 127) // 128, (n + 127) // 128, (k // 32 + 3) // 4,
+                                           x_scale_u8.data_ptr(), weight_scale.data_ptr(), alpha)
+                                else:
+                                    runner(inputs=[q_input, weight.t(), x_scale_u8, weight_scale, out_dtype, out, None], tactic=-1)
+                                if bias is not None:
+                                    out += bias
+                                return out.view(*input.shape[:-1], n)
+                            pin_tactic = args[5] if len(args) > 5 else kwargs.get('pin_tactic', False)
+                            return original(q_input.view(*input.shape), weight, weight_scale,
+                                            input_scale=x_scale_u8, bias=bias, output_dtype=out_dtype,
+                                            backend=backend, pin_tactic=pin_tactic)
     return original(input, *args, **kwargs)
 
 
-def install(registry, hook_type):
-    from xtier.packs.deepseek_v4 import paged_indexer, wo_a
+def _markov_step_bias(original, self, prev_tokens, *, hidden_states=None, state=None):
+    """On SM120, cuBLAS dispatches a 530 us legacy GEMV for M=1 [1, 256] x [129280, 256] BF16, whereas M=2 dispatches
+    its L2-resident Tensor-Core kernel in 230 us (-0.30 ms per decode step, bitwise-identical tokens)."""
+    if (getattr(self, '_opt_markov_w2_bf16', False) and prev_tokens.numel() == 1 and prev_tokens.is_cuda):
+        latent = self.get_prev_embeddings(prev_tokens)
+        if latent.dim() == 2 and latent.shape[0] == 1:
+            shard = getattr(self, '_tp_shard', None)
+            if shard is None:
+                w = self.markov_w2.weight
+                bias = torch.nn.functional.linear(latent.to(w.dtype).expand(2, -1).contiguous(), w)[:1].float()
+                return bias, state
+            w_local = self.markov_w2.weight[shard.org_vocab_start:shard.org_vocab_end]
+            bias = torch.nn.functional.linear(latent.to(w_local.dtype).expand(2, -1).contiguous(), w_local)[:1]
+            return bias, state
+    return original(self, prev_tokens, hidden_states=hidden_states, state=state)
 
-    registry.register(INDEXER, _make_candidate_indexer, hook_type.AROUND)
+
+def install(registry, hook_type):
+    from xtier.packs.deepseek_v4 import mhc_sm120, ragged_verify, recall, wo_a
+
+    registry.register('sglang.srt.speculative.dspark_components.dspark_planner.DSparkVerifyPlanner.set_forced_budget_frac',
+                      ragged_verify.forced_budget, hook_type.AFTER)
     registry.register(REPLAY_TAIL, _replay_tail, hook_type.AROUND)
     wo_a.install(registry, hook_type)
-    paged_indexer.install(registry, hook_type)
+    mhc_sm120.install(registry, hook_type)
     if os.environ.get('XTIER_FP8_CONFIGS', '1') != '0':   # speed only: 0 keeps SGLang's own configs
         registry.register(FP8_CONFIGS, _fp8_configs, hook_type.AROUND)
     registry.register(MXFP8_LINEAR, _mxfp8_linear, hook_type.AROUND)
+    if torch.cuda.get_device_capability() == (12, 0):
+        registry.register(MOE_FORWARD_NORMAL, _moe_forward_normal_hook, hook_type.AROUND)
     if torch.cuda.get_device_capability()[0] < 9:
         from xtier.packs.deepseek_v4 import mhc_splitk, sparse_mla
         registry.register(FLASH_MLA, sparse_mla.flash_mla_with_kvcache, hook_type.AROUND)
@@ -342,6 +641,15 @@ def install(registry, hook_type):
         if os.environ.get('XTIER_ENGRAM_PREFETCH', '1') != '0':
             registry.register(f'{ENGRAM_LAYER}.__init__', _engram_layer_init, hook_type.AFTER)
             registry.register(f'{HASHER}.forward', _prefetch, hook_type.AFTER)
+            registry.register(FORWARD_BATCH_INIT, _on_forward_batch_init, hook_type.AFTER)
+    if os.environ.get('XTIER_DS_SKIP_INTERMEDIATE_SWA_REPLAY', 'auto') != '0':
+        if os.environ.get('XTIER_ENGRAM_ROWS', '') != 'nvme' or os.environ.get('XTIER_ENGRAM_PREFETCH', '1') == '0':
+            registry.register(FORWARD_BATCH_INIT, _on_forward_batch_init, hook_type.AFTER)
+        registry.register(TAIL_LAYOUT, _late_layer_tail_layout, hook_type.AROUND)
     if os.environ.get('XTIER_DRAFT_LMHEAD_FP8', '1') != '0' and torch.cuda.get_device_capability() >= (8, 9):
         registry.register(f'{DSPARK_DRAFT}.attach_shared_modules', _attach_shared, hook_type.AFTER)
         registry.register(DRAFT_PROJECT, _draft_project, hook_type.AROUND)
+    if os.environ.get('XTIER_DS_MARKOV_PAD2', '1') != '0' and torch.cuda.get_device_capability()[0] == 12:
+        registry.register('sglang.srt.models.deepseek_v4_dspark.DSparkV4MarkovHead.step_bias',
+                          _markov_step_bias, hook_type.AROUND)
+    recall.install(registry, hook_type)

@@ -17,9 +17,11 @@ python3 -m xtier.console       # http://127.0.0.1:8100/
 | `--host` | `127.0.0.1` | 监听地址。从别的机器访问用 SSH 隧道：`ssh -L 8100:127.0.0.1:8100 主机` |
 | `--port` | `8100` | |
 | `--config NAME` | 全部 | 只列出 `configs/NAME`（可重复） |
-| `--state-dir` | `~/.local/state/xtier-console` | 状态、各模型上次用的参数、模型服务的日志 |
+| `--state-dir` | `~/.local/state/xtier-console` | 状态、各模型上次用的参数、（没有 `--log-dir` 时）模型服务的日志 |
+| `--log-dir` | `STATE_DIR/logs` | 模型服务的日志。服务同步写日志，这块盘卡住时解码也跟着停，要放在可靠的盘上（[常见问题](faq.md#解码停了几十秒到两分钟然后自己恢复)） |
 | `--runner` | `auto` | `systemd`：模型服务跑在用户级的临时 scope 里；`setsid`：独立会话，按进程组停止。`auto`：有用户级 systemd 就用它 |
 | `--unit` | `xtier-console` | systemd scope 的名字 |
+| `--cpu-weight` | `10000` | systemd scope 的 `CPUWeight`（1–10000，systemd 默认 100；0 = 不设）。专家线程占满几乎所有核，同一个用户管理器下别的进程一抢 CPU，解码就慢十倍；登录会话里的程序用 `tools/low_cpu.sh` 起（[常见问题](faq.md#解码突然慢了十倍别的程序一停又恢复)） |
 | `--mem-guard-gib` | `20` | 主机可用内存低于这么多 GiB 就停掉模型服务（`tools/mem_guard.sh`；0 = 不守护） |
 
 - 报告“在线”之前，控制台先经模型服务按顺序发三条带采样的短请求（提示约 340、2,500、6,800 token，对应各个 prefill 档，
@@ -72,6 +74,8 @@ def tags(o):
 
 - 参数是白名单：页面传来的值不在 `choices` 里就拒绝，`build()` 只拿到校验过的值。
 - 开 / 关两个取值的参数（第一个是开）可以加 `'switch': True`，页面上显示成拨动开关，例如 `elastic_option()` 的弹性热专家。
+- `interleave_option(choices, hint)`：「Prefill 中穿插 decode」，SGLang 的 `--prefill-decode-interval N`，默认开（各模型实测的那一档）。一块 prefill 和一步 decode 的耗时各模型不同，所以挡位由各模型的条目给，文字里写实测效果（`bench/interleave_probe.py`，[报告](reports/2026-11-10-prefill-interleave.md)）；`interleave_args(o)` 给出启动参数。
+- `share_option(default, hint, off_when)`：「CPU 分担 prefill」（`XTIER_PREFILL_CPU_SHARE`），读长提示时让空闲的 CPU 同时算一部分专家。只有 DeepSeek 的条目用它（默认开）；GLM、Qwen 实测更慢，没有加（[报告](reports/2026-11-11-prefill-chunk.md)）。
 - 默认值写实测过的配置，`bench` 写 README 测速表里的数；实测配置变了，两处一起改。
 - `python3 tests/console_check.py` 把每个模型每种参数组合都构建一遍，并检查页面和接口。
 

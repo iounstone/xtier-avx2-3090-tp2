@@ -25,8 +25,9 @@ Safety, so that a model never runs out of memory because of the extra slots:
 - XTIER_CACHE_ELASTIC_RESERVE_GIB (2): free device memory never given to slots (lazy kernel loads, workspaces);
 - before every forward that allocates (prefill, mixed, draft extend) the deficit to its predicted need x
   XTIER_CACHE_ELASTIC_MARGIN (1.25) plus the reserve is released;
-- every XTIER_CACHE_ELASTIC_CHECK (16) decode forwards: free memory under XTIER_CACHE_ELASTIC_CRITICAL_GIB (1)
-  releases every extra slot and stops growing for XTIER_CACHE_ELASTIC_COOLDOWN_S (600);
+- every XTIER_CACHE_ELASTIC_CHECK (16) decode forwards: free memory under XTIER_CACHE_ELASTIC_CRITICAL_GIB (1), also
+  once the allocator's cache is emptied, releases every extra slot and stops growing for
+  XTIER_CACHE_ELASTIC_COOLDOWN_S (600);
 - an out-of-memory error in a forward while extra slots are held releases them all, empties the allocator's cache,
   turns the elastic cache off for the process and runs the forward once more. That keeps the server up, but the second
   run is not the first run: the layers before the error have already updated what a forward updates in place (with an
@@ -36,6 +37,10 @@ Safety, so that a model never runs out of memory because of the extra slots:
 Per layer (layout): address space for XTIER_CACHE_ELASTIC_MAX (2.0) x its configured slots
 (XTIER_CACHE_ELASTIC_MAX_SLOTS: a number), at most every expert; XTIER_CACHE_ELASTIC_BASE (1.0) x them mapped for good.
 XTIER_CACHE_ELASTIC_IDLE (32): decode forwards after an allocating one before slots are added again.
+XTIER_CACHE_ELASTIC_IDLE_CHUNK (1024): the same after a prefill forward that filled its chunk (--chunked-prefill-size):
+the prompt's next chunk follows. With --prefill-decode-interval N another request decodes N steps between two chunks;
+slots added then went back before every chunk (2026-11-10, DeepSeek V4.1, N = 150: 8.4 GiB released and uploaded again
+at each of ten chunks).
 XTIER_CACHE_ELASTIC_EXTRAPOLATE (2): how far a need seen is scaled up to bound a larger forward.
 XTIER_CACHE_ELASTIC_DEBUG=1: a log line for every need learnt and every prediction made while extra slots are held.
 """
@@ -48,8 +53,11 @@ import time
 
 import torch
 
+from xtier import config
+
 logger = logging.getLogger(__name__)
 GIB = 2 ** 30
+RING_EVICTIONS = 2048   # evictions xtier_mailbox_pool_shrink posts at once: half the command ring (csrc/mailbox POOL_RING)
 FORWARD = 'sglang.srt.model_executor.model_runner.ModelRunner.forward'
 ON_IDLE = 'sglang.srt.managers.scheduler.Scheduler.on_idle'
 _governor = None
@@ -144,6 +152,8 @@ class Governor:
         self.critical = _env('XTIER_CACHE_ELASTIC_CRITICAL_GIB', 1.0) * GIB
         self.margin = _env('XTIER_CACHE_ELASTIC_MARGIN', 1.25)
         self.idle = int(_env('XTIER_CACHE_ELASTIC_IDLE', 32))
+        self.idle_chunk = int(_env('XTIER_CACHE_ELASTIC_IDLE_CHUNK', 1024))
+        self.chunking = False           # the last prefill forward of the target model filled its chunk: more follow
         self.every = max(1, int(_env('XTIER_CACHE_ELASTIC_CHECK', 16)))
         self.cooldown = _env('XTIER_CACHE_ELASTIC_COOLDOWN_S', 600.0)
         self.lock = threading.Lock()    # one resize at a time
@@ -157,7 +167,8 @@ class Governor:
         self.extrapolate = _env('XTIER_CACHE_ELASTIC_EXTRAPOLATE', 2.0)
         self.debug = os.environ.get('XTIER_CACHE_ELASTIC_DEBUG', '0') == '1'
         self.recent = []                # the needs of the last small allocating forwards
-        self.small = int(_env('XTIER_CACHE_ELASTIC_SMALL', 4096))
+        hm0 = max(config.hybrid_prefill_max(), config.gpu_prefill_min())
+        self.small = int(_env('XTIER_CACHE_ELASTIC_SMALL', min(512, max(64, hm0 - 1)) if hm0 > 0 else 512))
         self.released = self.added = 0
         self.last_log = 0.0
 
@@ -170,7 +181,10 @@ class Governor:
         if ctx is None or tokens < 1:
             return None
         best = None
+        hm = 0 if draft else max(config.hybrid_prefill_max(), config.gpu_prefill_min())
         for (t, c), n in self.seen.get(draft, {}).items():
+            if hm > 0 and (t < hm <= tokens or t < 2048 <= tokens):   # staging regime changes at hm and 2048
+                continue
             f = max(1.0, tokens / t) * max(1.0, ctx / c)
             if f <= self.extrapolate and (best is None or n * f < best):
                 best = n * f
@@ -220,6 +234,16 @@ class Governor:
             g.join()
         self.stop.clear()
 
+    def _settle(self):
+        """Commit rounds until everything the policy posted is applied and its copies landed (the policy paused)."""
+        lib = self.lib
+        for _ in range(400):
+            self.commit()
+            torch.cuda.synchronize()
+            if _check(lib, lib.xtier_mailbox_pool_quiesce(25)) == 0:
+                return
+        raise RuntimeError('xtier elastic cache: the expert policy did not settle')
+
     def release(self, target, why):
         """Down to `target` extra slots (at least 0) before the memory is needed; returns the slots released."""
         self._stop_growth()
@@ -231,23 +255,26 @@ class Governor:
             t0 = time.perf_counter()
             _check(lib, lib.xtier_mailbox_pool_pause(1))
             try:
-                for _ in range(400):
-                    self.commit()
-                    torch.cuda.synchronize()
-                    rc = _check(lib, lib.xtier_mailbox_pool_quiesce(25))
-                    if rc == 0:
-                        break
-                else:
-                    raise RuntimeError('xtier elastic cache: the expert policy did not settle')
-                _check(lib, lib.xtier_mailbox_pool_shrink(target))
-                self.commit()                # the evictions leave the residency table ...
-                torch.cuda.synchronize()     # ... before the granules go
+                self._settle()
+                # The command ring takes RING_EVICTIONS evictions at once: the slots go in steps over every layer, each
+                # applied before the next (2026-11-10 audit R6: 92 layers x 23 slots refused, nothing released).
+                step = max(1, RING_EVICTIONS // max(1, len(self.pools)))
+                k = self.extra
+                while k > target:
+                    k = max(target, k - step)
+                    _check(lib, lib.xtier_mailbox_pool_shrink(k))
+                    self._settle()           # the evictions leave the residency table before the granules go
                 freed = self.bytes(target, self.extra)
+                # cuMemUnmap invalidates the device VAs at once. _settle() above only drains the
+                # kernels launched before it; the scheduler does not take the governor lock, so a
+                # forward can still be submitted while the loop below unmaps. Drain both sides.
+                torch.cuda.synchronize()
                 for p in self.pools:
                     keep = self._slots(p, target)
                     for a in p.arena:
                         _check(lib, lib.xtier_mailbox_vmm_unmap(C.c_void_p(a.data_ptr()), keep * a[0].numel()))
                     p.active = keep
+                torch.cuda.synchronize()
                 n, self.extra = self.extra - target, target
             finally:
                 lib.xtier_mailbox_pool_resume()
@@ -337,9 +364,12 @@ class Governor:
 
     # --- forward hooks ---
 
-    def before_alloc(self, tokens, draft, ctx):
-        """A forward that allocates: release what its predicted need and the reserve do not leave free."""
+    def before_alloc(self, tokens, draft, ctx, full=False):
+        """A forward that allocates: release what its predicted need and the reserve do not leave free. full: it
+        fills its prefill chunk (the prompt goes on in another forward)."""
         self.since = 0
+        if not draft:
+            self.chunking = full
         self._stop_growth()   # before the free memory is read
         if self.extra <= 0:
             return
@@ -363,23 +393,39 @@ class Governor:
         self.decodes += 1
         if self.decodes % self.every:
             return
-        if self.extra > 0 and self.free_bytes() < self.critical:
+        # What a prefill left in the allocator's cache is not in use: read again once that is emptied. A 128K prompt's
+        # last chunk that needed 4 GiB more than predicted left 0.9 GiB free on the device, held by the cache alone
+        # (2026-11-12, DeepSeek V4.1 with a 1M-token KV pool): every extra slot went back, none was added for the
+        # cooldown, and decode was 10% slower for one request, 20% for four
+        if self.extra > 0 and self.free_bytes() < self.critical and self.free_bytes(empty=True) < self.critical:
             self.emergency(f'free memory under {self.critical / GIB:.1f} GiB')
             return
         # not before a request's prefill has been seen: the decode-sized forwards of SGLang's start-up (CUDA graph
         # warm-ups, the adaptive speculation's captures) come before serving, and the captures need the memory
-        if (self.off or not self.seen or self.since < self.idle or self.extra >= self.cap
+        # nor between the chunks of a long prompt (decode steps of another request, --prefill-decode-interval): the next
+        # chunk would take the slots back
+        idle = self.idle_chunk if self.chunking else self.idle
+        if (self.off or not self.seen or self.since < idle or self.extra >= self.cap
                 or time.monotonic() < self.calm_until or (self.grower is not None and self.grower.is_alive())):
             return
         from xtier.cache import pool
         if not pool.started():
             return
+        try:
+            from sglang.kernels.ops.attention.flash_attn.cute.interface import clear_shear_bias_workspace
+            clear_shear_bias_workspace()   # release grow-only FA4 rel_bias prefill scratch (6-8 GiB on Inkling-2)
+        except Exception:
+            pass
         torch.cuda.empty_cache()   # what the last prefill left cached in the allocator
         target = self.fit(torch.cuda.mem_get_info()[0] - self.reserve - self.buffer())
         if target <= self.extra:
             return
         self.grower = threading.Thread(target=self._grow, args=(target, 2), name='xtier-elastic-grow', daemon=True)
         self.grower.start()
+
+
+def is_chunking() -> bool:
+    return _governor is not None and _governor.chunking
 
 
 def register(pools, lib, commit):
@@ -406,6 +452,13 @@ def _context(forward_batch):
         cpu = getattr(forward_batch, 'seq_lens_cpu', None)
         n = None if cpu is None else int(cpu.sum())
     return None if n is None else int(n)
+
+
+def _fills_chunk(runner, tokens):
+    """A prefill forward at the chunk size (--chunked-prefill-size; within a sixteenth: chunks end on page
+    boundaries): the scheduler cut a prompt there, its next chunk follows."""
+    chunk = getattr(getattr(runner, 'server_args', None), 'chunked_prefill_size', None) or 0
+    return chunk > 0 and tokens * 16 >= chunk * 15
 
 
 def _oom(e):
@@ -439,7 +492,7 @@ def _forward(original, runner, forward_batch, *args, **kwargs):
     tokens = int(ids.shape[0]) if ids is not None and ids.dim() > 0 else 0
     draft = bool(getattr(runner, 'is_draft_worker', False))
     ctx = _context(forward_batch)
-    _guarded(g, g.before_alloc, tokens, draft, ctx)
+    _guarded(g, g.before_alloc, tokens, draft, ctx, _fills_chunk(runner, tokens))
     torch.cuda.reset_peak_memory_stats()
     before, held = torch.cuda.memory_allocated(), torch.cuda.memory_reserved()
     retry = False

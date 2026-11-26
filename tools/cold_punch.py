@@ -9,8 +9,10 @@ files (KEY.ranges, next to the manifest). With the server stopped:
 Nothing is punched unless every byte matched. The holes free the expert tensors' blocks and nothing else: the files
 keep their sizes, modification times, headers and other tensors (SGLang's loader goes through them as before, XTier does
 not read the punched tensors), and the marker XTIER-COLD-ONLY in the model directory makes any start that would read
-them stop (cold.require_checkpoint). The records are then the only copy: losing a drive of the store means downloading
-the model again, and SGLang without XTier cannot load this directory.
+them stop (cold.require_checkpoint). The store is marked too (its manifest's layers 'only', KEY.only beside it): a start
+from another directory with the same store (a variant, a copy without the marker) stops instead of writing the records
+over. The records are then the only copy: losing a drive of the store means downloading the model again, and SGLang
+without XTier cannot load this directory.
 """
 import argparse
 import ctypes as C
@@ -59,6 +61,15 @@ def read(fd, offset, nbytes, slot):
     return addr + offset - a0
 
 
+def scratch(slot, nbytes):
+    """The address of the thread's buffer `slot` of at least nbytes (not read into)."""
+    buffers = _local.__dict__.setdefault('buffers', {})
+    if slot not in buffers or len(buffers[slot][0]) < nbytes:
+        buf = mmap.mmap(-1, -(-nbytes // ALIGN) * ALIGN)
+        buffers[slot] = buf, C.addressof(C.c_char.from_buffer(buf))
+    return buffers[slot][1]
+
+
 class Layer:
     """One layer's records (manifest) and the checkpoint tensors they hold (KEY.ranges)."""
 
@@ -67,9 +78,11 @@ class Layer:
         self.part = sum(self.sizes)
         self.at = [sum(self.sizes[:k]) for k in range(len(self.sizes))]   # a piece's place in a node part
         self.nodes = entry['record'] // self.part
-        if self.nodes * self.part != entry['record'] or self.nodes != sum(entry['parts']):
+        self.units = entry.get('units', 1)   # XTIER_COLD_UNITS of the store that wrote them
+        if self.nodes * self.part != entry['record'] or self.nodes * self.units != sum(entry['parts']):
             stop(f'layer {layer_id}: {self.part}-byte node parts do not make its {entry["record"]}-byte records')
-        self.where = cold.where_records(cold.hand_out(entry['parts']), entry['parts'], self.part)
+        self.unit_bytes = [sum(b for _, _, b in u) for u in cold._unit_pieces(self.sizes, self.units)]
+        self.where = cold.where_records(entry.get('map') or cold.hand_out(entry['parts']), self.unit_bytes)
         self.starts, self.stored = entry['starts'], entry['stored']
         self.tensors = {}   # expert -> [(piece, file number, offset, bytes)]
         for e, piece, f, offset, nbytes in noted['reads']:
@@ -82,9 +95,20 @@ class Layer:
             stop(f'layer {layer_id}: the noted tensors are not the six pieces of each stored expert')
 
     def parts(self, i, fds):
-        """The addresses of the i-th stored record's node parts, read."""
-        return [read(fds[d], offset, self.part, n)
-                for n, (d, offset) in enumerate(self.where(self.starts, i, n) for n in range(self.nodes))]
+        """The addresses of the i-th stored record's node parts, read (a part in units: its units one after another,
+        which is the part's own layout)."""
+        if self.units == 1:
+            return [read(fds[d], offset, self.part, n)
+                    for n, (d, offset) in enumerate(self.where(self.starts, i, n) for n in range(self.nodes))]
+        out = []
+        for n in range(self.nodes):
+            whole, at = scratch(('part', n), self.part), 0
+            for t, nbytes in enumerate(self.unit_bytes):
+                d, offset = self.where(self.starts, i, n * self.units + t)
+                C.memmove(whole + at, read(fds[d], offset, nbytes, (n, t)), nbytes)
+                at += nbytes
+            out.append(whole)
+        return out
 
 
 class Store:
@@ -99,11 +123,13 @@ class Store:
                 stop(f'{len(found)} stores of {model.name} noted in {first}: --key picks one')
             key = found[0].name[:-len('.ranges')]
         self.key = key
+        self.manifest_path = first / f'{key}.json'
         try:
-            manifest = json.loads((first / f'{key}.json').read_text())
+            manifest = json.loads(self.manifest_path.read_text())
             ranges = json.loads((first / f'{key}.ranges').read_text())
         except (OSError, ValueError) as e:
             stop(f'store {key}: {e} (a start with XTIER_COLD=1 writes it)')
+        self.manifest = manifest
         self.source, self.names = ranges['source'], ranges['files']
         self.layers, self.entries = [], []
         for layer_id, noted in sorted(ranges['layers'].items(), key=lambda kv: int(kv[0])):
@@ -123,6 +149,26 @@ class Store:
 
     def record_files(self):
         return [d / f'{self.key}.cold' for d in self.paths]
+
+    def mark(self, only):
+        """The store's own note that its layers' records are the only copy (only: who took them out) or no longer
+        (None): the manifest's entries, then KEY.only (cold.Store reads it when the manifest is not usable)."""
+        for L in self.layers:
+            entry = self.manifest['layers'][L.id]
+            if only is None:
+                entry.pop('only', None)
+            else:
+                entry['only'] = only
+        cold.write_json(self.manifest_path, self.manifest)
+        path = cold.only_path(self.paths[0], self.key)
+        listed = cold.only_layers(self.paths[0], self.key) - {'*'}
+        ids = {L.id for L in self.layers}
+        listed = listed | ids if only is not None else listed - ids
+        if listed:
+            cold.write_json(path, dict(layers=sorted(listed, key=int), model=(only or {}).get('model', ''),
+                                       date=time.strftime('%Y-%m-%d %H:%M:%S')))
+        else:
+            path.unlink(missing_ok=True)
 
     def open_records(self):
         return [os.open(p, os.O_RDONLY | os.O_DIRECT | os.O_CLOEXEC) for p in self.record_files()]
@@ -236,9 +282,11 @@ def punch(model, paths, key, dry_run, threads):
     if dry_run:
         return
     stats = [p.stat() for p in st.files]
+    date = time.strftime('%Y-%m-%d %H:%M:%S')
     write_marker(model, dict(key=st.key, paths=[str(d) for d in paths], layers=[L.id for L in st.layers],
                              files={n: [s.st_size, s.st_mtime_ns] for n, s in zip(st.names, stats)},
-                             date=time.strftime('%Y-%m-%d %H:%M:%S')))   # first: a crash below leaves the guard on
+                             date=date))   # first: a crash below leaves the guards on
+    st.mark(dict(model=str(model), date=date))
     freed = 0
     for p, s, file in zip(st.files, stats, spans):
         fd = os.open(p, os.O_RDWR | os.O_CLOEXEC)
@@ -273,6 +321,7 @@ def restore(model, paths, key, threads):
     st.compare(threads)
     for p, name in zip(st.files, st.names):
         os.utime(p, ns=(p.stat().st_atime_ns, marker['files'][name][1]))
+    st.mark(None)   # the store's note first: the marker still guards the directory meanwhile
     (model / cold.MARKER).unlink()
     print(f'restored: {need / 2 ** 30:.1f} GiB written back and compared', flush=True)
 

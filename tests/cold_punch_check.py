@@ -1,8 +1,9 @@
 """tools/cold_punch.py and the guards around it on a small made-up checkpoint and store (two node parts on two drives):
 a compare changes nothing and refuses a record that differs or a file with another hard link; a punch frees the expert
-tensors' blocks and nothing else, keeps the checkpoint id; a punched layer can only load from the store, even after a
-model .json changed or with another ranking, and an unusable manifest does not delete the records; a restore gives the
-files back byte for byte.
+tensors' blocks and nothing else, keeps the checkpoint id, marks the store; a punched layer can only load from the
+store, even after a model .json changed or with another ranking, and an unusable manifest does not delete the records
+(not from another directory either); a restore gives the files back byte for byte and clears the store's mark.
+tests/cold_sole_copy_check.py: starts from another directory with the same store.
     python tests/cold_punch_check.py DIR      (a directory on a drive with holes and O_DIRECT; removed at the end)
 """
 import hashlib
@@ -25,7 +26,7 @@ os.environ.update(XTIER_COLD='1', XTIER_COLD_PATHS=':'.join(map(str, DRIVES)), X
 from xtier.cache import cold  # noqa: E402
 
 H, I, E, NODES, FORMAT, THREADS = 2048, 1024, 4, 2, 'mxfp4', 2
-KEY = f'test-model-E{E}-H{H}-I{I}-{FORMAT}-n{NODES}'
+KEY = f'test-model-E{E}-H{H}-I{I}-{FORMAT}-n{NODES}' + ('-u3' if os.environ.get('XTIER_COLD_UNITS') == '3' else '')
 TOOL = [sys.executable, str(Path(__file__).resolve().parents[1] / 'tools' / 'cold_punch.py'), str(MODEL)]
 PATHS = ['--paths', ':'.join(map(str, DRIVES))]
 sizes, part, record = cold._layout(H, I, NODES, FORMAT)
@@ -70,31 +71,35 @@ for number, chunk in enumerate((order[:len(order) // 2], order[len(order) // 2:]
         f.write(rng.randbytes(777))
 (MODEL / 'config.json').write_text('{}')
 
-# the records, as attach writes them, and the manifest
-counts, drive_of = cold._drive_parts(NODES, len(DRIVES))
-where = cold.where_records(drive_of, counts, part)
+# the records, as attach writes them (XTIER_COLD_UNITS=3: each node part in three units), and the manifest
+units, unit_bytes, counts, drive_of = cold._unit_layout(sizes, NODES, len(DRIVES))
+U = len(units)
+where = cold.where_records(drive_of, unit_bytes)
 fds = [os.open(d / f'{KEY}.cold', os.O_CREAT | os.O_RDWR) for d in DRIVES]
 manifest = {'version': 2, 'layers': {}}
-share = [c * part for c in counts]
+share = where.share
 for number, lid in enumerate((0, 1)):
     starts = [number * E * s for s in share]
     stored = [3, 1, 0, 2]
     for i, e in enumerate(stored):
         for n in range(NODES):
-            d, offset = where(starts, i, n)
-            body = b''.join(tensors[lid, e, k][n * sizes[k]:(n + 1) * sizes[k]] for k in range(6))
-            os.pwrite(fds[d], body, offset)
+            body, at = b''.join(tensors[lid, e, k][n * sizes[k]:(n + 1) * sizes[k]] for k in range(6)), 0
+            for t in range(U):   # a part's units, one after another, are the part
+                d, offset = where(starts, i, n * U + t)
+                os.pwrite(fds[d], body[at:at + unit_bytes[t]], offset)
+                at += unit_bytes[t]
     manifest['layers'][str(lid)] = dict(record=record, stored=stored, starts=starts, parts=counts,
-                                        ends=[s + E * z for s, z in zip(starts, share)], source=cold.source())
+                                        ends=[s + E * z for s, z in zip(starts, share)], source=cold.source(),
+                                        **({'units': U, 'map': drive_of} if U > 1 else {}))
 for fd in fds:
     os.fsync(fd)
 (DRIVES[0] / f'{KEY}.json').write_text(json.dumps(manifest))
 
 # the notes of a start
 st = cold.store(KEY)
-cold._ranges[0] = (sizes, E, reads[0])
-cold._ranges[1] = (sizes, E, reads[1])
-cold._ranges[2] = (sizes, E, reads[1][:5])   # incomplete: stays in the checkpoint
+cold._ranges[0] = (st, sizes, E, reads[0])
+cold._ranges[1] = (st, sizes, E, reads[1])
+cold._ranges[2] = (st, sizes, E, reads[1][:5])   # incomplete: stays in the checkpoint
 cold.save_ranges()
 noted = json.loads((DRIVES[0] / f'{KEY}.ranges').read_text())
 check('ranges: complete layers only, file names', sorted(noted['layers']) == ['0', '1'] and sorted(noted['files'])
@@ -125,6 +130,10 @@ link.unlink()
 
 code, out = tool(*PATHS)
 check('punch', code == 0 and (MODEL / cold.MARKER).exists(), out[-80:])
+marked = json.loads((DRIVES[0] / f'{KEY}.json').read_text())['layers']
+check('the store knows its records are the only copy', all(marked[k].get('only', {}).get('model') == str(MODEL.resolve())
+                                                          for k in ('0', '1'))
+      and cold.only_layers(DRIVES[0], KEY) == {'0', '1'})
 freed = (blocks - sum(p.stat().st_blocks for p in MODEL.glob('*.safetensors'))) * 512
 total = sum(len(t) for t in tensors.values())
 check('blocks freed', total - 2 * 4096 * len(tensors) <= freed <= total, f'{freed} of {total}')
@@ -172,6 +181,14 @@ try:
     check('an unusable manifest stops the start', False)
 except RuntimeError as e:
     check('an unusable manifest stops the start', 'only copy' in str(e), str(e)[:60])
+cold._marker.clear()
+cold._marker.append(None)   # a start from another directory (no marker): the store's KEY.only stops it
+try:
+    cold.Store(KEY)
+    check('an unusable manifest, another directory: stops the start', False)
+except RuntimeError as e:
+    check('an unusable manifest, another directory: stops the start', 'only copy' in str(e), str(e)[:60])
+cold._marker.clear()
 check('the records are still there', all((d / f'{KEY}.cold').stat().st_size > 0 for d in DRIVES))
 (DRIVES[0] / f'{KEY}.json').write_text(text)
 
@@ -187,6 +204,9 @@ os.utime(MODEL / 'model-1.safetensors', ns=(stat.st_atime_ns, stat.st_mtime_ns))
 
 code, out = tool('--restore')
 check('restore', code == 0 and not (MODEL / cold.MARKER).exists(), out[-70:])
+check("restore clears the store's note", not any('only' in v for v in json.loads((DRIVES[0] / f'{KEY}.json')
+                                                                                 .read_text())['layers'].values())
+      and not cold.only_path(DRIVES[0], KEY).exists())
 check('the files are back, byte for byte, with their times', ids() == before
       and all(p.stat().st_mtime_ns == t for p, t in times.items()))
 # what the punch left in place was the original too: only bytes inside the noted tensors differ from it

@@ -34,7 +34,7 @@ import numpy as np
 
 logger = logging.getLogger(__name__)
 ALIGN = 4096
-SCALE_LIMIT = {'mxfp4': 254, 'nvfp4': 126}   # the engine's check of its sources' block scales (engine.cpp)
+SCALE_LIMIT = {'mxfp4': 254, 'nvfp4': 126, 'mxfp8': 254}   # the engine's check of its sources' block scales (engine.cpp)
 # (bulk parameter index, loader shard) -> slot piece (xtier_shard order: gate, up, gate scales, up scales, down, down scales)
 PIECES = {(0, 'w1'): 0, (0, 'w3'): 1, (1, 'w2'): 4, (2, 'w1'): 2, (2, 'w3'): 3, (3, 'w2'): 5}
 
@@ -99,9 +99,10 @@ def locate(bulk, shard, expert, w, hidden, inter, experts, scale_format, tp_rank
         return None
     if piece is None or not 0 <= expert < experts:
         return None
-    group = 32 if scale_format == 'mxfp4' else 16
+    group = 32 if scale_format in ('mxfp4', 'mxfp8') else 16
+    wdiv = 1 if scale_format == 'mxfp8' else 2
     H, I = hidden, inter
-    cols = (H // 2, H // 2, H // group, H // group, I // 2, I // group)[piece]   # of the rank's slot piece
+    cols = (H // wdiv, H // wdiv, H // group, H // group, I // wdiv, I // group)[piece]   # of the rank's slot piece
     if piece < 4:   # w1 / w3 and their scales: the rank's rows, one range of the tensor
         shape, start, nbytes, columns = (I * tp_size, cols), tp_rank * I * cols, I * cols, None
     else:           # w2 and its scales: the rank's columns of every row
@@ -110,7 +111,38 @@ def locate(bulk, shard, expert, w, hidden, inter, experts, scale_format, tp_rank
     if w.dim() != 2 or tuple(w.shape) != shape or w.element_size() != 1 or not w.is_contiguous():
         return None
     where = file_range(w.data_ptr(), shape[0] * shape[1])
-    return None if where is None else (expert, piece, where[0], where[1] + start, nbytes, columns)
+    if where is None or not _direct(where[0]):
+        return None
+    return expert, piece, where[0], where[1] + start, nbytes, columns
+
+
+_direct_ok = {}   # checkpoint file -> whether it reads with O_DIRECT
+
+
+def _direct(path):
+    """Whether `path` reads with O_DIRECT: tmpfs before Linux 6.6 and some overlay or network filesystems refuse it.
+    Tried when its first tensor is noted: such a file's layers load the usual way (logged once) instead of every read
+    failing at the end of loading (2026-11-10 audit R11)."""
+    ok = _direct_ok.get(path)
+    if ok is None:
+        ok = True
+        buf = mmap.mmap(-1, ALIGN)   # page-aligned, as O_DIRECT needs
+        view = memoryview(buf)
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_DIRECT | os.O_CLOEXEC)
+            try:
+                os.preadv(fd, [view], 0)
+            finally:
+                os.close(fd)
+        except OSError as e:
+            ok = False
+            logger.warning('xtier: XTIER_FAST_LOAD=1, but %s cannot be read with O_DIRECT (%s): the layers in it load '
+                           'the usual way', path, e)
+        finally:
+            view.release()
+            buf.close()
+        _direct_ok[path] = ok
+    return ok
 
 
 class Reader:

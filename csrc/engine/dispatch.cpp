@@ -28,9 +28,12 @@ struct Impl {
     void (*slot_unpin)(void*,int);
     void (*cold_plan_stats)(void*,double*);
     int (*set_swiglu)(void*,float,float);
+    int (*set_situ)(void*,float,float);
     int (*shape)(void*,int*);
     int (*read_probe)(void*,int,int,const uint16_t*,const int32_t*,const float*,float*);
     int (*forward)(void*,int,int,const uint16_t*,const int32_t*,const float*,float*);
+    int (*forward_decode)(void*,int,int,const uint16_t*,const int32_t*,const float*,float*);
+    void (*tail_stats)(void*,double*);
     void *(*retain)(void*);
     void (*destroy)(void*);
     void (*last_timings)(void*,double*);
@@ -78,7 +81,7 @@ const Impl *load(const char *isa) {
     Impl &m=impl_storage;std::string p=std::string(isa)+"_";
     bool ok=bind(h,p,"xtier_last_error",m.last_error)&&bind(h,p,"xtier_isa",m.isa)&&
             bind(h,p,"xtier_create3",m.create3)&&
-            bind(h,p,"xtier_set_swiglu",m.set_swiglu)&&bind(h,p,"xtier_shape",m.shape)&&bind(h,p,"xtier_read_probe",m.read_probe)&&
+            bind(h,p,"xtier_set_swiglu",m.set_swiglu)&&bind(h,p,"xtier_set_situ",m.set_situ)&&bind(h,p,"xtier_shape",m.shape)&&bind(h,p,"xtier_read_probe",m.read_probe)&&
             bind(h,p,"xtier_forward",m.forward)&&bind(h,p,"xtier_retain",m.retain)&&
             bind(h,p,"xtier_destroy",m.destroy)&&bind(h,p,"xtier_last_timings",m.last_timings)&&
             bind(h,p,"xtier_localize",m.localize)&&bind(h,p,"xtier_shard",m.shard)&&
@@ -86,7 +89,8 @@ const Impl *load(const char *isa) {
             bind(h,p,"xtier_create4",m.create4)&&bind(h,p,"xtier_place",m.place)&&
             bind(h,p,"xtier_slot_table",m.slot_table)&&bind(h,p,"xtier_slot_pieces",m.slot_pieces)&&
             bind(h,p,"xtier_cold_attach",m.cold_attach)&&bind(h,p,"xtier_slot_pin",m.slot_pin)&&
-            bind(h,p,"xtier_slot_unpin",m.slot_unpin)&&bind(h,p,"xtier_cold_plan_stats",m.cold_plan_stats);
+            bind(h,p,"xtier_slot_unpin",m.slot_unpin)&&bind(h,p,"xtier_cold_plan_stats",m.cold_plan_stats)&&
+            bind(h,p,"xtier_forward_decode",m.forward_decode)&&bind(h,p,"xtier_tail_stats",m.tail_stats);
     if(!ok)return nullptr;
     m.name=isa;
     return &m;
@@ -147,6 +151,7 @@ int xtier_slot_pieces(void *plan,int slot,int node,void **pointers,size_t *bytes
     auto p=impl();return p?p->slot_pieces(plan,slot,node,pointers,bytes):-1;
 }
 int xtier_set_swiglu(void *plan,float alpha,float beta){auto p=impl();return p?p->set_swiglu(plan,alpha,beta):-1;}
+int xtier_set_situ(void *plan,float gate_cap,float up_cap){auto p=impl();return p?p->set_situ(plan,gate_cap,up_cap):-1;}
 int xtier_shape(void *plan,int *out){auto p=impl();return p?p->shape(plan,out):-1;}
 int xtier_read_probe(void *plan,int m,int k,const uint16_t *x,const int32_t *ids,const float *rw,float *y) {
     auto p=impl();return p?p->read_probe(plan,m,k,x,ids,rw,y):-1;
@@ -154,6 +159,10 @@ int xtier_read_probe(void *plan,int m,int k,const uint16_t *x,const int32_t *ids
 int xtier_forward(void *plan,int m,int k,const uint16_t *x,const int32_t *ids,const float *rw,float *y) {
     auto p=impl();return p?p->forward(plan,m,k,x,ids,rw,y):-1;
 }
+int xtier_forward_decode(void *plan,int m,int k,const uint16_t *x,const int32_t *ids,const float *rw,float *y) {
+    auto p=impl();return p?p->forward_decode(plan,m,k,x,ids,rw,y):-1;
+}
+void xtier_tail_stats(void *plan,double *out){if(auto p=impl())p->tail_stats(plan,out);}
 void *xtier_retain(void *plan){auto p=impl();return p?p->retain(plan):nullptr;}
 void xtier_destroy(void *plan){if(auto p=impl())p->destroy(plan);}
 void xtier_last_timings(void *plan,double *out){if(auto p=impl())p->last_timings(plan,out);}

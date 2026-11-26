@@ -25,7 +25,7 @@ extern "C" {
 // 0 disables the clamp. create owns an explicitly NUMA-bound, sharded copy (overrides
 // inherited interleave policy for its own mappings only). The input buffers can be
 // released after create returns. experts=10..512; threads<=128, divisible by the node count.
-// scale_format: 0=NVFP4 (E4M3/16), 1=MXFP4 (UE8M0/32).
+// scale_format: 0=NVFP4 (E4M3/16), 1=MXFP4 (UE8M0/32), 2=MXFP8 (FP8 E4M3 weights, UE8M0/32).
 // MXFP4 globals must be arrays of 1. Shard scales retain compact 32-wide UE8M0
 // blocks; packed weights are unchanged. NVFP4 retains its original layout.
 void *xtier_create3(int hidden,int inter,int experts,int threads,float limit,int scale_format,
@@ -45,8 +45,10 @@ void *xtier_create4(int hidden,int inter,int experts,int slots,int threads,float
 // expert already in another slot leaves that one). From the plan's one caller, between forwards. Returns the expert
 // the slot held or -1; -2 invalid arguments, -3 a forward in progress.
 int xtier_place(void *plan,int expert,int slot);
-// Cold experts handled by the forward: files[e*nodes+n] / offsets[e*nodes+n] locate expert e's node part n in the
-// store (cold/store.cpp; the six pieces of xtier_slot_pieces back to back), files[e*nodes] = -1 for an expert that
+// Cold experts handled by the forward: files[(e*nodes+n)*units+t] / offsets[(e*nodes+n)*units+t] locate unit t of
+// expert e's node part n in the store (cold/store.cpp). units is XTIER_COLD_UNITS, read here: 1 (default), the
+// part's six pieces of xtier_slot_pieces back to back; 3, the gate piece, the up piece, then the other four
+// (xtier/cache/cold.py _unit_pieces). files[e*nodes*units] = -1 for an expert that
 // never leaves RAM (it must be in a slot). Before a forward runs, the experts its routes name that are not in RAM are read into the
 // slots of the experts with the lowest decayed use counts (initial counts `scores`, may be NULL; halved every
 // `half_life` forwards) that the call does not use and nobody pinned. With XTIER_COLD_OVERLAP=1 (default) the forward
@@ -57,8 +59,8 @@ int xtier_cold_attach(void *plan,void *store,const int32_t *files,const long lon
 // -1 if it is not in RAM.
 int xtier_slot_pin(void *plan,int expert);
 void xtier_slot_unpin(void *plan,int slot);
-// out[6]: forwards, experts read from NVMe, seconds the forwards waited for reads; the same for the forwards of at
-// most 8 tokens (decode steps).
+// out[7]: forwards, experts read from NVMe, seconds the forwards waited for reads; the same for the forwards of at
+// most 24 tokens (decode calls); experts not in RAM XTIER_TAIL_SKIP left out (reads saved, once a forward).
 void xtier_cold_plan_stats(void *plan,double *out);
 // table[0..experts): the slot of every expert, -1 if in none. Returns the slot count, or -1 (-3: a forward in progress).
 int xtier_slot_table(void *plan,int32_t *table);
@@ -68,11 +70,14 @@ int xtier_slot_pieces(void *plan,int slot,int node,void **pointers,size_t *bytes
 // GPT-OSS SwiGLU (MiniMax M3): gate*sigmoid(alpha*gate)*(up+beta) after the clamp. The defaults 1 / 0 keep the
 // plain SiLU path; set before the first forward. 0 on success.
 int xtier_set_swiglu(void *plan, float alpha, float beta);
+// Soft-capped SiTU activation (Inkling-2): (gate_cap*tanh(gate/gate_cap))*sigmoid(gate)*(up_cap*tanh(up/up_cap));
+// 0 disables the corresponding cap (both 0 keeps SwiGLU). Before the first forward.
+int xtier_set_situ(void *plan, float gate_cap, float up_cap);
 // Four ints: hidden, inter, experts, largest decode batch per CUDA slot (8).
 int xtier_shape(void *plan, int *shape);
 
 // x: BF16 bits [m,H], ids: int32 [m,k], routing: float32 [m,k].
-// y: float32 [m,H]. m=1..2048, k=1..10. Buffers must not alias.
+// y: float32 [m,H]. m=1..2048, k=1..16. Buffers must not alias.
 // FP32 intermediate and accumulation; no BF16 rounding after SiLU.
 // One caller per plan; different plans serialize on a process-wide shared pool.
 // All active plans must request the same thread count. Create after worker spawn;
@@ -88,6 +93,16 @@ int xtier_read_probe(void *plan, int m, int k, const uint16_t *x, const int32_t 
 int xtier_localize(void *plan);
 int xtier_forward(void *plan, int m, int k, const uint16_t *x, const int32_t *ids,
                    const float *routing, float *y);
+// xtier_forward on the decode path (the CUDA bridge's slots: decode steps, speculative verify windows, prompts of at
+// most XTIER_DECODE_MAX tokens). XTIER_TAIL_SKIP=K/N (keep/total, e.g. 5/6: read at create, a malformed value fails
+// it; unset or 0, the default, is off; changes the output): a call of top-k N and at most XTIER_TAIL_SKIP_TOKENS (8)
+// tokens leaves out every expert that no one of its tokens has among its K largest routes (by weight; ties: the
+// earlier route first), in RAM or not: neither read nor computed, the other routes keep their weights. Routes given
+// as -1 (served on the GPU) are not computed here; their weights still count for the ranks.
+int xtier_forward_decode(void *plan, int m, int k, const uint16_t *x, const int32_t *ids,
+                          const float *routing, float *y);
+// out[3]: the decode-path calls XTIER_TAIL_SKIP looked at, the distinct experts they routed to, the ones it left out.
+void xtier_tail_stats(void *plan, double *out);
 // Query only from the sequential caller after a completed forward, not concurrently.
 // Two wall-clock durations in microseconds: gate+SiLU barrier, down+reduce barrier.
 void xtier_last_timings(void *plan, double *times);
