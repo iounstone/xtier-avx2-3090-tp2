@@ -71,4 +71,18 @@ def prefill_mask(pool, ids, weights, R):
     if _seen[0] % 920 == 0:
         logger.info('xtier tail skip (eval, keep %d/%d): %.2f%% of the routes set to zero so far (%d of %d)', R,
                     ids.shape[1], 100 * _seen[2] / max(1, _seen[1]), _seen[2], _seen[1])
+        if os.environ.get('XTIER_TAIL_SKIP_STATS', '0') == '1' and bool(drop.any()):
+            dd = weights[drop].detach().float().flatten()[:20000]
+            qs = torch.quantile(dd, torch.tensor([0.1, 0.5, 0.9], device=dd.device))
+            logger.info('xtier tail skip dropped weights: p10 %.4f p50 %.4f p90 %.4f max %.4f (k=%d)',
+                        float(qs[0]), float(qs[1]), float(qs[2]), float(dd.max()), ids.shape[1])
+    if os.environ.get('XTIER_TAIL_SKIP_RENORM', '0') == '1':
+        # The same rule as a decode (csrc/engine/engine.cpp tail_skip with the setting): the kept CPU routes
+        # of a token scaled by s/(s-lost), so that dropping the tail keeps the CPU part's magnitude.
+        cpu = (pool.table[ids.clamp(min=0).long()] < 0) if pool is not None else torch.ones_like(drop)
+        kept = cpu & ~drop
+        s_cpu = (weights * cpu).sum(dim=1, keepdim=True)
+        s_kept = (weights * kept).sum(dim=1, keepdim=True)
+        scale = torch.where(s_kept > 1e-6, s_cpu / s_kept.clamp(min=1e-6), torch.ones_like(s_kept))
+        return torch.where(kept, weights * scale, weights.masked_fill(drop, 0.0))
     return weights.masked_fill(drop, 0.0)

@@ -41,8 +41,10 @@ SCALE_NAME = re.compile(r'(?:^|\.)(layers|mtp)\.(\d+)\.attn\.wo_a\.scale$')
 LAYER_NAME = re.compile(r'(?:^|\.)(layers|stages)\.(\d+)\.')
 BLOCK = 32                        # the checkpoint's FP8 block (rows and columns)
 FAST_SHAPE = (2, 1024, 4096)      # (groups, rank, dim) of SGLang's own BF16 fast paths (TP4): left to them
-MAX_T = int(os.environ.get('XTIER_DS_WO_A_MAX_T', '96'))
-BLOCK_T, BLOCK_R, BLOCK_H = 16, 32, 128   # 256 CTAs for (8, 1024, 4096): FP8 30 us (BLOCK_R 128 as in lkqmoe: 32.5)
+MAX_T = int(os.environ.get('XTIER_DS_WO_A_MAX_T', '16'))
+BLOCK_T = int(os.environ.get('XTIER_DS_WO_A_BLOCK_T', '16'))
+BLOCK_R = int(os.environ.get('XTIER_DS_WO_A_BLOCK_R', '32'))
+BLOCK_H = int(os.environ.get('XTIER_DS_WO_A_BLOCK_H', '128'))   # 256 CTAs for (8, 1024, 4096): FP8 30 us (BLOCK_R 128 as in lkqmoe: 32.5)
 _scales = {}        # FP8 weight data_ptr -> FP32 block scales [rows / 32, cols / 32]
 _scratch = {}       # (device, numel) -> BF16 buffer for dequantized larger calls
 _capture = [None]   # {layer: E8M0 scale} while the target model loads
@@ -55,7 +57,8 @@ def enabled():
 @triton.jit
 def _einsum_kernel(o_ptr, w_ptr, s_ptr, out_ptr, T, o_st, o_sg, o_sh, w_sg, w_sr, w_sh, s_stride, out_st, out_sg,
                    out_sr, R: tl.constexpr, D: tl.constexpr, FP8: tl.constexpr, SCALE_BN: tl.constexpr,
-                   SCALE_BK: tl.constexpr, BLOCK_T: tl.constexpr, BLOCK_R: tl.constexpr, BLOCK_H: tl.constexpr):
+                   SCALE_BK: tl.constexpr, BLOCK_T: tl.constexpr, BLOCK_R: tl.constexpr, BLOCK_H: tl.constexpr,
+                   FAST: tl.constexpr = True):
     """out[t, g, r] = sum_h o[t, g, h] * w[g, r, h], w = FP8 x its E8M0 block scale (FP8) or BF16; FP32 accumulator."""
     t = tl.program_id(0) * BLOCK_T + tl.arange(0, BLOCK_T)
     r = tl.program_id(1) * BLOCK_R + tl.arange(0, BLOCK_R)
@@ -73,8 +76,12 @@ def _einsum_kernel(o_ptr, w_ptr, s_ptr, out_ptr, T, o_st, o_sg, o_sh, w_sg, w_sr
             k = h0 // SCALE_BK + tl.arange(0, BLOCK_H // SCALE_BK)
             s = tl.load(s_ptr + ((g * R + r) // SCALE_BN)[:, None] * s_stride + k[None, :],
                         mask=r_mask[:, None] & (k * SCALE_BK < D)[None, :], other=0.0)
-            w = tl.reshape(tl.reshape(e4m3_f32(w), (BLOCK_R, BLOCK_H // SCALE_BK, SCALE_BK)) * s[:, :, None],
-                           (BLOCK_R, BLOCK_H)).to(tl.bfloat16)
+            if FAST:
+                w = tl.reshape(tl.reshape(_e4m3_fast(w), (BLOCK_R, BLOCK_H // SCALE_BK, SCALE_BK)) * s[:, :, None],
+                               (BLOCK_R, BLOCK_H)).to(tl.bfloat16)
+            else:
+                w = tl.reshape(tl.reshape(e4m3_f32(w), (BLOCK_R, BLOCK_H // SCALE_BK, SCALE_BK)) * s[:, :, None],
+                               (BLOCK_R, BLOCK_H)).to(tl.bfloat16)
         acc = tl.dot(a, tl.trans(w), acc=acc)
     tl.store(out_ptr + t[:, None] * out_st + g * out_sg + r[None, :] * out_sr, acc.to(out_ptr.dtype.element_ty),
              mask=t_mask[:, None] & r_mask[None, :])
@@ -91,10 +98,184 @@ def _dequant_kernel(w_ptr, s_ptr, out_ptr, rows, cols, s_stride, SCALE_BN: tl.co
     tl.store(out_ptr + r[:, None] * cols + c[None, :], (e4m3_f32(w) * s).to(tl.bfloat16), mask=mask)
 
 
+# --- decode GEMV with split-K -------------------------------------------------
+# T=1 makes the operation a GEMV: read R*D FP8 bytes, scale, multiply by one vector,
+# reduce. The tl.dot path above is bound by CTA count there, not by math, so this
+# path trades tensor cores for CTAs.
+GB_R = int(os.environ.get('XTIER_DS_WO_A_GB_R', '8'))
+GB_H = int(os.environ.get('XTIER_DS_WO_A_GB_H', '256'))
+SM_COUNT = 82
+
+# Short-K, many-row projections (wq_b: R=16384, D=1280) stay on the tl.dot einsum,
+# which at T=1 runs 512 CTAs of BLOCK_R=32 and reaches 555 GB/s. The GEMV above
+# trades the tensor cores for CTAs and 4-byte rows, so it scales to 2048 CTAs; with
+# two warps per CTA (more CTAs resident per SM) it reads the same 21 MB at 752 GB/s,
+# 27 % faster. Tiles were swept at that shape; BLOCK_H 512 and 4 warps both lose
+# there because D=1280 gives the row tile only 2.5 KB to hide latency behind.
+SKINNY_D = int(os.environ.get('XTIER_DS_WO_A_SKINNY_D', '1536'))
+SKINNY_MIN_R = int(os.environ.get('XTIER_DS_WO_A_SKINNY_MIN_R', '4096'))
+SKINNY_GB_R = int(os.environ.get('XTIER_DS_WO_A_SKINNY_GB_R', '8'))
+SKINNY_GB_H = int(os.environ.get('XTIER_DS_WO_A_SKINNY_GB_H', '256'))
+SKINNY_WARPS = int(os.environ.get('XTIER_DS_WO_A_SKINNY_WARPS', '2'))
+_scratch_f32 = {}
+_lut = {}          # device -> BF16 table of the 256 E4M3 values
+
+
+def _lut_for(device):
+    """E4M3 byte -> its exact value as a 512 B BF16 table.
+
+    The format has a 4-bit exponent and a 3-bit mantissa, so every value it can hold (subnormals
+    included) is exact in BF16. Reading the table costs one L1 gather per weight, against about a
+    dozen integer ops for the bit surgery in _e4m3_fast; at the shapes below that is 18 % of the
+    decode GEMV. The values are the ones _e4m3_fast produces, so results stay bit-identical.
+    """
+    t = _lut.get(str(device))
+    if t is None:
+        v = torch.arange(256, dtype=torch.int32)
+        r = (((v & 0x7F) + 0x3C0) << 20) | ((v & 0x80) << 24)
+        sub_ = (v & 7).to(torch.float32) * 0.001953125
+        sub_ = torch.where((v & 0x80) != 0, -sub_, sub_)
+        mag = torch.where((v & 0x78) == 0, sub_, r.view(torch.float32))
+        val = torch.where((v & 0x7F) == 0x7F, torch.full_like(mag, float('nan')), mag)
+        t = val.to(torch.bfloat16).to(device)
+        _lut[str(device)] = t
+    return t
+
+
+@triton.jit
+def _e4m3_fast(b):
+    """E4M3 byte -> FP32 by bit surgery (~1.33x faster than arch.e4m3_f32 on sm_86).
+
+    ((e + 120) << 23) | (m << 20) collapses to one add and one shift because the
+    exponent rebias rides in the 0x3C0 constant. Only the subnormal range (e == 0,
+    |x| < 2^-6) needs the FP32 value, and 0x7F / 0xFF stay NaN. Bit-exact against
+    arch.e4m3_f32 over random 32x32-block-scaled weights.
+    """
+    v = b.to(tl.int32)
+    r = (((v & 0x7F) + 0x3C0) << 20) | ((v & 0x80) << 24)
+    sub = (v & 7).to(tl.float32) * 0.001953125
+    sub = tl.where((v & 0x80) != 0, -sub, sub)
+    mag = tl.where((v & 0x78) == 0, sub, r.to(tl.float32, bitcast=True))
+    return tl.where((v & 0x7F) == 0x7F, float('nan'), mag)
+
+
+@triton.jit
+def _gemv_kernel(o_ptr, w_ptr, s_ptr, lut, out_ptr, o_sg, o_sh, w_sg, w_sr, w_sh, s_stride, out_sg, out_sr,
+                 R: tl.constexpr, D: tl.constexpr, FP8: tl.constexpr,
+                 SCALE_BN: tl.constexpr, SCALE_BK: tl.constexpr,
+                 BLOCK_R: tl.constexpr, BLOCK_H: tl.constexpr, SPLIT: tl.constexpr,
+                 LUT: tl.constexpr = True):
+    pid_r = tl.program_id(0)
+    g = tl.program_id(1)
+    sp = tl.program_id(2)
+    r = pid_r * BLOCK_R + tl.arange(0, BLOCK_R)
+    r_mask = r < R
+    acc = tl.zeros((BLOCK_R,), tl.float32)
+    span = (D + SPLIT - 1) // SPLIT
+    d_lo = ((span * sp) // BLOCK_H) * BLOCK_H
+    # non-final splits end on a BLOCK_H boundary too, otherwise their tail overlaps
+    # the next split's aligned start and those elements get summed twice
+    d_hi = D if sp == SPLIT - 1 else min(D, (span * (sp + 1) // BLOCK_H) * BLOCK_H)
+    for h0 in range(d_lo, d_hi, BLOCK_H):
+        h = h0 + tl.arange(0, BLOCK_H)
+        h_mask = h < d_hi
+        a = tl.load(o_ptr + g * o_sg + h * o_sh, mask=h_mask, other=0.0)
+        w = tl.load(w_ptr + g * w_sg + r[:, None] * w_sr + h[None, :] * w_sh,
+                    mask=r_mask[:, None] & h_mask[None, :], other=0.0)
+        if FP8:
+            k = h0 // SCALE_BK + tl.arange(0, BLOCK_H // SCALE_BK)
+            s = tl.load(s_ptr + ((g * R + r) // SCALE_BN)[:, None] * s_stride + k[None, :],
+                        mask=r_mask[:, None] & (k * SCALE_BK < D)[None, :], other=0.0)
+            if LUT:   # 512 B table: one gather, and the same values as the bit surgery
+                f = tl.load(lut + w.to(tl.int32)).to(tl.float32)
+            else:
+                f = _e4m3_fast(w)
+            w = tl.reshape(tl.reshape(f, (BLOCK_R, BLOCK_H // SCALE_BK, SCALE_BK)) * s[:, :, None],
+                           (BLOCK_R, BLOCK_H)).to(tl.bfloat16)
+        acc += tl.sum(w.to(tl.float32) * a[None, :].to(tl.float32), axis=1)
+    if SPLIT == 1:
+        tl.store(out_ptr + g * out_sg + r * out_sr, acc.to(out_ptr.dtype.element_ty), mask=r_mask)
+    else:
+        tl.atomic_add(out_ptr + g * out_sg + r * out_sr, acc, mask=r_mask)
+
+
+@triton.jit
+def _cast_kernel(src, dst, n, BLOCK: tl.constexpr):
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    m = i < n
+    tl.store(dst + i, tl.load(src + i, mask=m, other=0.0).to(dst.dtype.element_ty), mask=m)
+
+
+def _fastdec_enabled():
+    return os.environ.get('XTIER_DS_WO_A_FASTDEC', '1') != '0'
+
+
+def _split_k_enabled():
+    return os.environ.get('XTIER_DS_WO_A_SPLIT_K', '1') != '0'
+
+
+def _lut_on():
+    return os.environ.get('XTIER_DS_WO_A_LUT', '1') != '0'
+
+
+def _skinny(R, D, G, fp8):
+    """A T=1 projection whose K is short enough that the einsum's CTAs cannot hide its latency."""
+    return (fp8 and G == 1 and os.environ.get('XTIER_DS_WO_A_GEMV_BIG', '1') != '0'
+            and D <= SKINNY_D and R >= SKINNY_MIN_R)
+
+
+def _gemv(o, w, scale):
+    T, G, D = o.shape
+    if T != 1:
+        raise NotImplementedError('split-K GEMV reduces one activation row; use the tl.dot path for T > 1')
+    R = w.shape[1]
+    fp8 = scale is not None
+    skinny = _skinny(R, D, G, fp8)
+    blk_r, blk_h, warps = ((SKINNY_GB_R, SKINNY_GB_H, SKINNY_WARPS) if skinny
+                           else (GB_R, GB_H, 4))
+    # The split was swept at 4 rows per CTA; BLOCK_R only sets the tile, so the decision keeps
+    # using that geometry: at 8 rows (R=2304) it would otherwise turn split on for a shape where
+    # split 1 measured fastest.
+    ctas = triton.cdiv(R, 4) * G
+    split = max(1, min(8, -(-4 * SM_COUNT // max(ctas, 1))))
+    out = torch.empty((T, G, R), dtype=o.dtype, device=o.device)
+    if split == 1:
+        tgt, otgt = out, out
+    else:
+        # Keyed by shape, not by numel: two shapes with the same number of elements would
+        # otherwise share this buffer and, through it, each other's strides.
+        key = (o.device, T, G, R)
+        buf = _scratch_f32.get(key)
+        if buf is None:
+            buf = torch.zeros((T, G, R), dtype=torch.float32, device=o.device)
+            _scratch_f32[key] = buf
+        buf.zero_()
+        tgt, otgt = buf, out
+    _gemv_kernel[(triton.cdiv(R, blk_r), G, split)](
+        o, w.view(torch.uint8) if fp8 else w, scale if fp8 else w,
+        _lut_for(o.device) if (fp8 and _lut_on()) else (w.view(torch.uint8) if fp8 else w), tgt,
+        o.stride(1), o.stride(2), w.stride(0), w.stride(1), w.stride(2),
+        scale.stride(0) if fp8 else 1, tgt.stride(1), tgt.stride(2),
+        R=R, D=D, FP8=fp8,
+        SCALE_BN=G * R // scale.shape[0] if fp8 else 1,
+        SCALE_BK=D // scale.shape[1] if fp8 else 1,
+        BLOCK_R=blk_r, BLOCK_H=blk_h, SPLIT=split, LUT=fp8 and _lut_on(),
+        num_warps=warps, num_stages=3)
+    if split > 1:
+        n = out.numel()
+        _cast_kernel[(triton.cdiv(n, 4096),)](tgt, otgt, n, BLOCK=4096, num_warps=4)
+    return otgt
+
+
 def einsum(o, w, scale=None):
     """o [T, G, D] BF16 x w [G, R, D] (FP8 with FP32 block scales [G R / bn, D / bk], or BF16) -> [T, G, R] BF16."""
     T, G, D = o.shape
     R = w.shape[1]
+    # T == 1 only: _gemv_kernel reduces a single activation row, it has no T dimension.
+    # Dispatching T == 2 here returned the first row and left the rest of the output untouched.
+    if (T == 1 and _split_k_enabled()
+            and (triton.cdiv(R, BLOCK_R) * G < 3 * SM_COUNT or _skinny(R, D, G, scale is not None))):
+        return _gemv(o, w, scale)
     out = torch.empty((T, G, R), dtype=o.dtype, device=o.device)
     fp8 = scale is not None
     s = scale if fp8 else w
@@ -102,7 +283,8 @@ def einsum(o, w, scale=None):
     _einsum_kernel[grid](o, w.view(torch.uint8) if fp8 else w, s, out, T, *o.stride(), *w.stride(), s.stride(0),
                          *out.stride(), R=R, D=D, FP8=fp8,
                          SCALE_BN=G * R // scale.shape[0] if fp8 else 1, SCALE_BK=D // scale.shape[1] if fp8 else 1,
-                         BLOCK_T=BLOCK_T, BLOCK_R=BLOCK_R, BLOCK_H=BLOCK_H, num_warps=4, num_stages=3)
+                         BLOCK_T=BLOCK_T, BLOCK_R=BLOCK_R, BLOCK_H=BLOCK_H, FAST=_fastdec_enabled(),
+                         num_warps=4, num_stages=3)
     return out
 
 
@@ -212,7 +394,12 @@ def _relative(a, b):
 
 
 def _convert(model, captured):
-    """Each captured layer's BF16 wo_a back to its exact FP8 form, checked; layers that do not check keep BF16."""
+    """Each captured layer's BF16 wo_a back to its exact FP8 form, checked; layers that do not check keep BF16.
+
+    Under TP>1 the checkpoint's E8M0 scale is the *whole* tensor while ``mod.wo_a.weight`` is this rank's row
+    shard, so the candidate row offsets of the scale are tried and the bit-exact round trip (plus the einsum
+    check against SGLang's BF16 form) picks the right one; a wrong offset simply keeps the layer in BF16.
+    """
     done, kept, freed = 0, [], 0
     for name, mod in model.named_modules():
         m = LAYER_NAME.search(name + '.')
@@ -228,18 +415,29 @@ def _convert(model, captured):
         if w is None or w.dtype != torch.bfloat16 or not w.is_cuda or w.dim() != 2:
             continue
         G, R = mod.n_local_groups, mod.o_lora_rank
-        s = captured[ckey].to(device=w.device).float().contiguous()
-        sn, sk = s.shape
-        ok = (G, R, w.shape[1]) != FAST_SHAPE and w.shape == (sn * BLOCK, sk * BLOCK) and G * R == w.shape[0]
-        if ok:
-            blocks = w.float().view(sn, BLOCK, sk, BLOCK)
-            fp8 = (blocks / s[:, None, :, None]).view_as(w).to(torch.float8_e4m3fn)
-            ok = torch.equal((fp8.float().view(sn, BLOCK, sk, BLOCK) * s[:, None, :, None]).view_as(w).to(w.dtype), w)
-            del blocks
-        if ok:
+        s_full = captured[ckey].to(device=w.device).float().contiguous()
+        sfn, sk = s_full.shape
+        sn = w.shape[0] // BLOCK
+        # Under TP>1 s_full has a row block per rank while w is this rank's row shard, so the
+        # candidate row offsets below are what tells them apart; sn > sfn cannot be a shard of it.
+        if ((G, R, w.shape[1]) == FAST_SHAPE or w.shape[1] != sk * BLOCK or G * R != w.shape[0]
+                or sn > sfn):
+            continue
+        wf = w.float().view(sn, BLOCK, sk, BLOCK)
+        fp8, s = None, None
+        for off in range(0, sfn - sn + 1, max(1, sn)):
+            cand = s_full[off:off + sn].contiguous()
+            cand_fp8 = (wf / cand[:, None, :, None]).view_as(w).to(torch.float8_e4m3fn)
+            if not torch.equal((cand_fp8.float().view(sn, BLOCK, sk, BLOCK) * cand[:, None, :, None]).view_as(w).to(w.dtype), w):
+                continue   # not a bit-exact round trip at this offset
             o = torch.randn(6, G, w.shape[1], device=w.device, dtype=torch.bfloat16)
-            ok = _relative(torch.einsum('tgd,grd->tgr', o, w.view(G, R, -1)), einsum(o, fp8.view(G, R, -1), s)) <= 1e-3
-        if not ok:
+            if _relative(torch.einsum('tgd,grd->tgr', o, w.reshape(G, R, -1)),
+                         einsum(o, cand_fp8.view(G, R, -1), cand)) > 1e-3:
+                continue   # round trips, but the einsum disagrees: wrong offset after all
+            fp8, s = cand_fp8, cand
+            break
+        del wf
+        if fp8 is None:
             kept.append(layer)
             continue
         mod.wo_a.weight = torch.nn.Parameter(fp8, requires_grad=False)

@@ -19,6 +19,7 @@ load: unreferenced slots never enter the sums. The hooks (registered below SM90 
 calls here, prefill included; other calls of flash_mla_with_kvcache stay FlashMLA's.
 """
 import functools
+import os
 
 import torch
 import triton
@@ -29,9 +30,14 @@ from xtier.arch import e4m3_f32
 NOPE, DIM = 448, 512             # FP8 values per token; with the 64 BF16 rope values, the head dim of Q, K and V
 DATA_BYTES, SCALE_BYTES = 576, 8  # a token's data row (448 + 2 x 64 bytes) and scale row (7 UE8M0 scales + 1 pad)
 BLOCK_N = 32                     # keys per iteration
-HEADS_PER_PROGRAM = 32           # with BLOCK_N 32 and 8 warps the fastest tiling that fits 99 KB of shared memory
-NUM_WARPS = 8
-KEYS_PER_SPLIT = 128             # decode-sized calls: keys of a row per program
+# Defaults are the author's (decode micro-bench on 2x RTX 3090: 0.154-0.160 ms either way, so keep what prefill likes;
+# HB=8/KS=64 was 4% faster for decode but cost 19% prefill).
+HEADS_PER_PROGRAM = int(os.environ.get('XTIER_MLA_HB', 32))
+NUM_WARPS = int(os.environ.get('XTIER_MLA_WARPS', 8))
+HB_ADAPT = os.environ.get('XTIER_MLA_HBADAPT', '1') != '0'      # halve the heads per program on decode-sized calls
+KEYS_PER_SPLIT = int(os.environ.get('XTIER_MLA_KEYSPLIT', 64))   # decode-sized calls: keys of a row per program
+# 64 rather than 128: it halves the keys per program, so a 640-key row covers twice the CTAs.
+# Unused when the key count already fills the SMs (prefill), where keys stays cdiv(topk, 64) * 64.
 LOG2E = 1.4426950408889634
 
 
@@ -189,9 +195,16 @@ def sparse_mla(q, k_cache, indices, topk_length, attn_sink, softmax_scale, extra
         c2, cb2, ps2, pb2, i2 = c1, cb1, ps1, pb1, i1
     topk1, topk2 = i1.shape[1], (i2.shape[1] if extra else 0)
     hb = HEADS_PER_PROGRAM
-    programs = rows * triton.cdiv(heads, hb)
-    keys = triton.cdiv(topk1 + topk2, 64) * 64
     target = 2 * _sms(q.device.index)
+    programs = rows * triton.cdiv(heads, hb)
+    while HB_ADAPT and programs * 2 <= target and hb > 8:
+        # Decode-sized call: one row of 64 heads is two programs, i.e. 10 CTAs on 82 SMs. Halving
+        # the heads per program doubles the CTAs at the same weight traffic (the acc tile is
+        # 16 x 512 either way); at 512 + 128 keys this was 45 % of the call. Prefill rows are
+        # many times the target already, so this loop never runs there.
+        hb //= 2
+        programs = rows * triton.cdiv(heads, hb)
+    keys = triton.cdiv(topk1 + topk2, 64) * 64
     if programs < target:   # decode-sized: split the keys over more programs
         keys = max(KEYS_PER_SPLIT, triton.cdiv(triton.cdiv(topk1 + topk2, triton.cdiv(target, programs)), 64) * 64)
     splits = triton.cdiv(topk1 + topk2, keys)

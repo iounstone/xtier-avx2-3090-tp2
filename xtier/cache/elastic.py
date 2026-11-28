@@ -42,6 +42,10 @@ the prompt's next chunk follows. With --prefill-decode-interval N another reques
 slots added then went back before every chunk (2026-11-10, DeepSeek V4.1, N = 150: 8.4 GiB released and uploaded again
 at each of ten chunks).
 XTIER_CACHE_ELASTIC_EXTRAPOLATE (2): how far a need seen is scaled up to bound a larger forward.
+XTIER_CACHE_ELASTIC_BUF_WINDOW (300): the recent needs that room is kept for are only those learnt in the last
+this many seconds of forwards; 0 keeps every one of them (the behaviour before time decay). Without it a long
+session's forwards of small batches at long contexts (972 tokens at 89548: 1.0 GiB) accumulate in the window and
+raise the 75th percentile for good, starving the extras (measured: free room fell from +0.84 to -0.21 GiB in 3 h).
 XTIER_CACHE_ELASTIC_DEBUG=1: a log line for every need learnt and every prediction made while extra slots are held.
 """
 import ctypes as C
@@ -146,6 +150,7 @@ class Governor:
         self.device = pools[0].arena[0].device
         self.extra = 0
         self.cap = max(p.S - p.base for p in pools)
+        self.last_room_log = 0.0   # XTIER_CACHE_ELASTIC_DEBUG: at most one growth-room line per 5 s
         self.row = [sum(a[0].numel() for a in p.arena) for p in pools]   # bytes of one slot per layer
         self.level = sum(self.row)   # bytes of one extra slot in every layer
         self.reserve = _env('XTIER_CACHE_ELASTIC_RESERVE_GIB', 2.0) * GIB
@@ -166,11 +171,14 @@ class Governor:
         self.seen = {}                  # draft? -> {(tokens, context) rounded down: the largest need seen there}
         self.extrapolate = _env('XTIER_CACHE_ELASTIC_EXTRAPOLATE', 2.0)
         self.debug = os.environ.get('XTIER_CACHE_ELASTIC_DEBUG', '0') == '1'
-        self.recent = []                # the needs of the last small allocating forwards
+        self.recent = []                # (time.monotonic(), need) of the last small allocating forwards
+        self.buf_window = _env('XTIER_CACHE_ELASTIC_BUF_WINDOW', 300.0)   # 0: no time decay
         hm0 = max(config.hybrid_prefill_max(), config.gpu_prefill_min())
         self.small = int(_env('XTIER_CACHE_ELASTIC_SMALL', min(512, max(64, hm0 - 1)) if hm0 > 0 else 512))
         self.released = self.added = 0
         self.last_log = 0.0
+        self.last_grow_check = 0.0    # grow_now's callers (the poller, on_idle) coalesce through this
+        self.last_alloc = 0.0         # when an allocating forward last ran: the poller stays 10 s clear of it
 
     # --- sizes ---
 
@@ -199,7 +207,7 @@ class Governor:
         """A forward's need, at its size and context rounded down to eighths of an octave (the largest need seen there;
         rounding down keeps every bound valid)."""
         if tokens <= self.small:
-            self.recent = (self.recent + [need])[-32:]
+            self.recent = (self.recent + [(time.monotonic(), need)])[-32:]
         if self.debug:
             logger.info('xtier elastic cache: learnt %.2f GiB for %d tokens%s at %s', need / GIB, tokens,
                         ' (draft)' if draft else '', 'an unknown context' if ctx is None else f'a {ctx}-token context')
@@ -253,6 +261,7 @@ class Governor:
                 return 0
             lib = self.lib
             t0 = time.perf_counter()
+            free0 = self.free_bytes()      # what the unmapped granules should show up as, in the line below
             _check(lib, lib.xtier_mailbox_pool_pause(1))
             try:
                 self._settle()
@@ -280,7 +289,8 @@ class Governor:
                 lib.xtier_mailbox_pool_resume()
         self.released += 1
         self._log(f'released {n} extra slots per layer ({freed / GIB:.1f} GiB) for {why} in '
-                  f'{(time.perf_counter() - t0) * 1e3:.0f} ms; +{self.extra} of +{self.cap} left')
+                  f'{(time.perf_counter() - t0) * 1e3:.0f} ms; free {free0 / GIB:.2f} -> '
+                  f'{self.free_bytes() / GIB:.2f} GiB; +{self.extra} of +{self.cap} left')
         return n
 
     def _grow(self, target, step):
@@ -323,12 +333,22 @@ class Governor:
                           f'({self.bytes(0, self.extra) / GIB:.1f} GiB)')
                 return
 
+    def _recent_values(self):
+        """The needs in the window: those of the forwards up to `small` tokens learnt in the last `buf_window`
+        seconds (every one of them when it is 0). Old ones go: a need seen hours ago is no forecast of the next
+        small prefill, and keeping it only raises the percentile."""
+        if self.buf_window > 0:
+            cut = time.monotonic() - self.buf_window
+            return [n for t, n in self.recent if t >= cut]
+        return [n for _, n in self.recent]
+
     def buffer(self):
         """Room kept free for the usual small prefill when slots are added: the 75th percentile of the recent needs
-        of the forwards up to `small` tokens."""
-        if len(self.recent) < 4:
+        of the forwards up to `small` tokens, in the last `buf_window` seconds (XTIER_CACHE_ELASTIC_BUF_WINDOW)."""
+        vals = self._recent_values()
+        if len(vals) < 4:
             return 0
-        return sorted(self.recent)[int(0.75 * (len(self.recent) - 1))] * self.margin
+        return sorted(vals)[int(0.75 * (len(vals) - 1))] * self.margin
 
     def fit(self, room):
         """The most extra slots, from the current count up, whose memory fits in `room` bytes."""
@@ -368,6 +388,7 @@ class Governor:
         """A forward that allocates: release what its predicted need and the reserve do not leave free. full: it
         fills its prefill chunk (the prompt goes on in another forward)."""
         self.since = 0
+        self.last_alloc = time.monotonic()
         if not draft:
             self.chunking = full
         self._stop_growth()   # before the free memory is read
@@ -380,12 +401,29 @@ class Governor:
             logger.info('xtier elastic cache: %s predicts %s, %.1f GiB free, +%d extra', what,
                         'nothing' if need is None else f'{need / GIB:.2f} GiB', self.free_bytes() / GIB, self.extra)
         if need is None:
-            self.release(0, f'{what}, no need seen bounds it')
-            return
+            # No bound covers this forward: it is larger than every need seen, in tokens or in context, by more
+            # than XTIER_CACHE_ELASTIC_EXTRAPOLATE. Releasing every extra slot here is safe but expensive: the
+            # slots then take a whole grow to come back, so a session whose prompts keep changing size (every
+            # chat turn, every bench scene) gives them up and takes them back all the time -- 2026-11-25, 0.1.10
+            # + DSPARK: 427-token prompts released the 9 slots at each turn, hit 0.55 -> 0.47, 8% slower than
+            # keeping them. The largest need learnt for a small forward is a better guess: it is what an average
+            # prefill of this class costs, and `keep(deficit)` still releases every slot the forward would not
+            # fit behind, so a genuinely larger one is handled exactly as before.
+            vals = self._recent_values()
+            if not vals:
+                self.release(0, f'{what}, no need seen bounds it')
+                return
+            need = max(vals)
+            if self.debug:
+                logger.info('xtier elastic cache: %s has no bound; using the largest small need, %.2f GiB', what,
+                            need / GIB)
         deficit = need + self.reserve - self.free_bytes()
         if deficit > 0:
             deficit = need + self.reserve - self.free_bytes(empty=True)
-        if deficit > 0:
+        # Hysteresis (2026-11-23): a release takes a whole slot, while a growth reads the free memory again
+        # after emptying the allocator's cache, i.e. higher. A deficit under half a slot is a reading, not a
+        # need: acting on it kicked a slot out that the next decode step put straight back, every 8 s.
+        if deficit >= self.level * 0.5:
             self.release(self.keep(deficit), f'{what} (needs {need / GIB:.1f} GiB)')
 
     def after_decode(self):
@@ -407,6 +445,14 @@ class Governor:
         idle = self.idle_chunk if self.chunking else self.idle
         if (self.off or not self.seen or self.since < idle or self.extra >= self.cap
                 or time.monotonic() < self.calm_until or (self.grower is not None and self.grower.is_alive())):
+            if self.debug and time.monotonic() - self.last_room_log >= 5.0:   # which gate is blocking growth
+                self.last_room_log = time.monotonic()
+                logger.info('xtier elastic cache: no growth: off=%s seen=%s since=%d of idle %d%s, extra %d of %d, '
+                            'calm %.0f s left, grower %s', self.off,
+                            {('draft' if k else 'target'): len(v) for k, v in self.seen.items()}, self.since, idle,
+                            ' (chunking)' if self.chunking else '', self.extra, self.cap,
+                            max(0.0, self.calm_until - time.monotonic()),
+                            'running' if self.grower is not None and self.grower.is_alive() else 'idle')
             return
         from xtier.cache import pool
         if not pool.started():
@@ -417,7 +463,64 @@ class Governor:
         except Exception:
             pass
         torch.cuda.empty_cache()   # what the last prefill left cached in the allocator
-        target = self.fit(torch.cuda.mem_get_info()[0] - self.reserve - self.buffer())
+        free = torch.cuda.mem_get_info()[0]
+        buf = self.buffer()
+        room = free - self.reserve - buf
+        target = self.fit(room)
+        if self.debug and time.monotonic() - self.last_room_log >= 5.0:   # the room the fit saw, and its inputs
+            self.last_room_log = time.monotonic()
+            r = sorted(n for _, n in self.recent)
+            # what the window left out: the buffer with every need kept, for a decay-off A/B from the same log
+            allb = (sorted(r)[int(0.75 * (len(r) - 1))] * self.margin) if len(r) >= 4 else 0
+            logger.info(
+                'xtier elastic cache: room %.2f GiB = free %.2f - reserve %.2f - buffer %.2f '
+                '(buffer = %d of %d recent in %gs, p75 %.2f GiB, no-decay would be %.2f GiB, recent [%s]); '
+                'fit -> +%d (now +%d, cap +%d)',
+                room / GIB, free / GIB, self.reserve / GIB, buf / GIB, len(self._recent_values()), len(r),
+                self.buf_window, (buf / self.margin) / GIB if self.margin else 0, allb / GIB,
+                ','.join('%.2f' % (x / GIB) for x in r), target, self.extra, self.cap)
+        if target <= self.extra:
+            return
+        self.grower = threading.Thread(target=self._grow, args=(target, 2), name='xtier-elastic-grow', daemon=True)
+        self.grower.start()
+
+    def grow_now(self):
+        """Add extra slots from an idle moment, without waiting for the decode counter.
+
+        `after_decode` only sees a decode forward that enters ModelRunner.forward. With CUDA graphs the decode
+        replays without entering it, so `self.since` stops at the capture's steps and the idle gate never opens:
+        on 2026-11-25 (0.1.10, DSPARK=1, bs=1 graphs) `since` froze at 12 of 32 and, after a prefill had released
+        the 9 extra slots at 18:41, +0 was added for 40 min -- hit 0.55 -> 0.49, general 42.8 -> 40.2. The empty
+        allocator cache is what keeps `free` at 2.7 GiB after that: `after_decode` empties it right before it
+        reads `free`, so with the gate shut the released memory never shows up as free either.
+
+        An idle scheduler is the safest moment to grow: no forward is running, so nothing takes a slot straight
+        back (the property XTIER_CACHE_ELASTIC_IDLE buys with its 32 decode steps)."""
+        now = time.monotonic()
+        if now - self.last_grow_check < 2.0:   # called from a 5 s poller and from on_idle: coalesce them
+            return
+        self.last_grow_check = now
+        if self.off or not self.seen or self.extra >= self.cap:
+            return
+        if now < self.calm_until or (self.grower is not None and self.grower.is_alive()):
+            return
+        from xtier.cache import pool
+        if not pool.started():
+            return
+        try:
+            from sglang.kernels.ops.attention.flash_attn.cute.interface import clear_shear_bias_workspace
+            clear_shear_bias_workspace()
+        except Exception:   # noqa: BLE001 - not every model has that workspace
+            pass
+        torch.cuda.empty_cache()   # what the last prefill left cached in the allocator is not in use
+        free = torch.cuda.mem_get_info()[0]
+        buf = self.buffer()
+        room = free - self.reserve - buf
+        target = self.fit(room)
+        if self.debug:
+            logger.info('xtier elastic cache: idle grow check: room %.2f GiB = free %.2f - reserve %.2f - buffer '
+                        '%.2f; fit -> +%d (now +%d, cap +%d)', room / GIB, free / GIB, self.reserve / GIB,
+                        buf / GIB, target, self.extra, self.cap)
         if target <= self.extra:
             return
         self.grower = threading.Thread(target=self._grow, args=(target, 2), name='xtier-elastic-grow', daemon=True)
@@ -434,10 +537,27 @@ def register(pools, lib, commit):
     _governor = Governor(pools, lib, commit)
     g = _governor
     bases = sorted({p.base for p in pools})
+    tot_base = sum(p.base for p in pools)
+    tot_full = sum(min(p.S, p.base + g.cap) for p in pools)
     logger.info('xtier elastic cache: %d layers, %s slots mapped, up to %d extra (%.2f GiB per extra slot in every '
-                'layer); reserve %.1f GiB, critical %.1f GiB, margin %.2f', len(pools),
-                bases[0] if len(bases) == 1 else f'{bases[0]}..{bases[-1]}', g.cap, g.level / GIB, g.reserve / GIB,
-                g.critical / GIB, g.margin)
+                'layer); total base %d slots, total full %d slots; reserve %.1f GiB, critical %.1f GiB, margin %.2f',
+                len(pools), bases[0] if len(bases) == 1 else f'{bases[0]}..{bases[-1]}', g.cap, g.level / GIB,
+                tot_base, tot_full, g.reserve / GIB, g.critical / GIB, g.margin)
+    # A poller, because nothing else is left to try: the decode forwards of a CUDA-graphed run replay without
+    # entering ModelRunner.forward (2026-11-25: `since` froze at 12 of 32 with DSPARK + bs=1 graphs, so the 9 slips
+    # a prefill had released never came back), and on_idle is only called when SGLang's event loop finds nothing to
+    # do (a server under load may never). 5 s of latency buys nothing here: slots are worth ~0.3 GiB each and a
+    # grow they call for costs nothing when nothing changed (grow_now is a no-op).
+    def _poll():
+        while not g.off:
+            time.sleep(5.0)
+            try:
+                if time.monotonic() - g.last_alloc < 10.0:   # a prefill just ran: another may follow any moment
+                    continue
+                g.grow_now()
+            except Exception:   # noqa: BLE001 - a periodic check must never take the server down
+                logger.exception('xtier elastic cache: growth check failed')
+    threading.Thread(target=_poll, name='xtier-elastic-poll', daemon=True).start()
 
 
 def _decode_like(forward_batch):
@@ -516,9 +636,15 @@ def _forward(original, runner, forward_batch, *args, **kwargs):
 
 
 def _on_idle(original, scheduler, *args, **kwargs):
-    if _flush_when_idle and scheduler.is_fully_idle():
+    idle = scheduler.is_fully_idle()
+    if _flush_when_idle and idle:
         _flush_when_idle.clear()
         scheduler.flush_cache()
+    # The decode forwards of a CUDA-graphed run replay without entering ModelRunner.forward, so after_decode never
+    # counts a decode step and its growth gate never opens: add the extra slots from an idle moment instead.
+    g = _governor
+    if g is not None and idle:
+        _guarded(g, g.grow_now)
     return original(scheduler, *args, **kwargs)
 
 
