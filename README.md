@@ -41,6 +41,82 @@ split-K 顺带修了两个自测才发现的 bug：`_gemv_kernel` 没有 T 维�
 
 仍未合入上游的一处：`_convert` 里 `w.shape == (sn*BLOCK, sk*BLOCK)` 在 TP>1 下永不成立，导致 wo_a 不进 FP8、白留 BF16。
 
+## 生产配置（定稿，2026-11-26）
+
+生产由两个脚本接力：`/home/hpy/sglang-1123/restore_dspark_prod.sh`（设环境变量）→ `run-ds41-prod.sh`（起服务）。下表是实测 **55.53 tok/s** 那套的**实际运行值**，每项都有 A/B 或 OOM 教训；改之前先看下一节的资源占用。
+
+**启动命令**（`ps` 抓到的 server_args）：
+
+```bash
+python -m sglang.launch_server \
+  --model-path /home/hpy/Models/DeepSeek-V4.1-Flash-1017 \
+  --served-model-name DeepSeek-V4.1-Flash-1017 --host 0.0.0.0 --port 39504 \
+  --tp-size 2 --trust-remote-code --max-running-requests 2 \
+  --chunked-prefill-size 16384 --max-prefill-tokens 16384 \
+  --context-length 262144 --max-total-tokens 262144 --mem-fraction-static 0.90 \
+  --moe-runner-backend marlin --disable-shared-experts-fusion --disable-custom-all-reduce \
+  --cuda-graph-backend-prefill disabled --cuda-graph-backend-decode full \
+  --cuda-graph-max-bs-decode 8 --enable-decoder-swa-bounded-replay \
+  --weight-loader-drop-cache-after-load \
+  --model-loader-extra-config '{"enable_multithread_load":"true"}' \
+  --reasoning-parser deepseek-v41 --tool-call-parser deepseekv41 \
+  --watchdog-timeout 1200 --enable-metrics --enable-cache-report \
+  --speculative-draft-model-path /home/hpy/Models/DeepSeek-V4.1-Flash-1017-dspark \
+  --speculative-algorithm DSPARK --speculative-dspark-block-size 2 \
+  --speculative-num-draft-tokens 3
+```
+
+**关键环境变量**（来源 `restore_dspark_prod.sh`，定稿值）：
+
+| 变量 | 定稿值 | 为什么是这个值 |
+|---|---|---|
+| `DSPARK_DRAFT` / `DSPARK_BLOCK` | **3 / 2** | 脚本兜底 6/5 会让 drafter 权重 0.66→3.61 GB、接受长度 0.50→0.39、gen 40.8→29.5 |
+| `XTIER_DRAFT_SLOTS` | **16** | 默认 -1（每专家驻留 GPU）触发 `pool.full=True`，drafter 永不再回 CPU；钉 16 恢复 separate residency group，6.6K prefill 不 OOM |
+| `XTIER_W4A8_MT` | **0** | 同条件 A/B 与 MT=2 打平（code 52.46 vs 52.49）；早先 +2.5 是 DSPARK 落到 6/5 的假象 |
+| `XTIER_CACHE_SLOTS` | **22** | 26 槽时 15.9K 长对话只抠得出 4 槽 1.5 GiB 就弹尽；22 槽能释放 7 槽 2.6 GiB，18.8K 也过 |
+| `XTIER_CACHE_ELASTIC_RESERVE_GIB` | **2.5** | 1.2 会 16K prefill OOM、3.4 掉槽；22 槽 + 2.5 时 hit 0.48–0.51、正常 +7/+9 |
+| `XTIER_THREADS` | **32** | 4 NUMA node × 8 物理核，SMT 兄弟关；60 线程同带宽但抢 load port |
+| `CUDA_VISIBLE_DEVICES` | **0,1** | 3060 已拆离，两张 3090 按 PCI_BUS_ID 枚举为 0/1（原来是 0/2） |
+| `NCCL_P2P_LEVEL` | **NVL** | NVLink 桥已装（NV4，4×14.062 GB/s）；15K-token prefill 2266.8/2276.8 vs 强制 PCIe 2096.1（**+8.2%**），桥坏要 loud fail |
+| `CUSTOM_AR` | **0** | 开 NCCL custom all-reduce，2-way 中位数 59.03→52.45（−11%）；decode 是 CPU-bound，spin-wait 抢核 |
+| `XTIER_CPU_VIT` / `XTIER_CPU_VIT_THREADS` | **1 / 32** | 视觉塔+aligner 驻 CPU fp32，省 ~925 MiB/卡；调用点幂等守卫防 DSPARK 二次 `load_model()` 把视觉打回单核 |
+| `OMP_NUM_THREADS` / `KMP_BLOCKTIME` | **32 / 0** | OMP 池必须建进程前定；KMP_BLOCKTIME=0 让空闲线程让核（否则 1521 patch 86 s vs 1.9 s） |
+| `XTIER_DOWN_BN` | **64** | 0.1.10 默认 128，H=5120 时只有 40 CTA vs 82 SM；64 才是生产实测值 |
+| `XTIER_DS_WO_A_GB_R` | **8** | 定稿值；fork 的 `run-ds41.sh` 兜底是 4 |
+| `XTIER_W4A8` / `XTIER_CACHE_GEMV` | **1 / 1** | CPU 侧 int8 解码专家 + GPU 侧单 token GEMV（`_gu_fuse/_dn_fuse`） |
+
+**踩过的坑**：启动时 cwd 必须在仓库父目录，不能在 `sglang-1030/` 这一层 —— 该层的 `xtier/` 没有 `__init__.py`，`import xtier` 会命中它变成 namespace package，插件静默加载失败，然后 Engram 走原生 GPU 路径、单层申请 45.78 GiB 直接 OOM。自查：`grep -c "Failed to load plugin"` 必须为 0，`grep -c "Engram layer.*on NVMe"` 应该是 4（2 层 × 2 rank）。
+
+**旧档（历史，勿用于生产）**：fork 里的 `configs/ds41-avx2-nps4-3090-tp2/run-ds41.sh` 仍是 11-24 之前的默认值 —— `DSPARK=0`（不开草稿）、`XTIER_THREADS=60`、26 主槽、`DSPARK_DRAFT=6`/`DSPARK_BLOCK=5`、无 `XTIER_DRAFT_SLOTS`。那份对应裸 decode 35.78 tok/s 基线（见[速度](#速度)），保留仅为复现历史数据。
+
+## 启动后资源占用（本机实测）
+
+`nvidia-smi` / `free -h` / `ps` 在 `DeepSeek-V4.1-Flash-1017` + TP2 + 256K 满配上下文、有请求负载时的读数（2026-11-28）：
+
+**显存**（每卡 24576 MiB）
+
+| | GPU 0 | GPU 1 |
+|---|---|---|
+| 已用 | **21383 MiB** | **21259 MiB** |
+| 空闲 | 2741 MiB | 2866 MiB |
+| 其中 scheduler 进程 | TP0 20538 MiB | TP1 20956 MiB |
+| 利用率 / 温度 | 71% / 74 °C | 65% / 68 °C |
+
+两张卡占用接近但不等，差约 124 MiB 来自各 rank 的 per-rank 驻留表与 NCCL buffer。剩余约 2.7 GiB 是给 Triton kernel / CUDA graph 的余量，别再往上加槽位。显存大项：22 个主专家槽 × 0.35 GiB/层 ≈ 7.7 GiB、drafter 常驻（`DRAFT_SLOTS=16`）约 0.66 GiB、KV 池 1.21 GiB（`fp8_e4m3`，按 197 万 token 预留）、SWA/indexer 工作区。
+
+**内存**（512 GB DDR4-2400，`free -h` 显示 503 GiB）
+
+| | 读数 | 说明 |
+|---|---|---|
+| used | **375 GiB** | 两个 `sglang::scheduler` 各 RSS ≈ 181 GiB（占大头） |
+| free / buff/cache | 50 GiB / 83 GiB | |
+| available | **128 GiB** | 系统还可再分配 |
+| swap | 8.0 GiB（几乎未用） | |
+
+scheduler 的 VSZ 各约 799 GiB、RSS 各约 181 GiB，差额主要是 Engram 嵌入表的 NVMe `mmap`（`XTIER_ENGRAM_ROWS=nvme`，把约 190 GB 行表放到 NVMe、只映射不实驻）与预注册的锁页缓冲——**RSS 不是实际独占物理内存**，两进程共享映射页。真正的主机内存瓶颈是 CPU 侧专家权重常驻，而 KV 与 Engram 已分别走显存/NVMe。
+
+> 口径提醒：这些数字是负载中采样，会随槽位命中、并发与 prefill 块大小浮动；`mem_fraction_static=0.90` 决定显存余量，别把剩余 2.7 GiB 当成可安全挤占的空间。
+
 ## 速度
 
 口径：`bench_ascii.py` 走 `/v1/chat/completions`，每档跑 ≥4 次，方差约 2%。**不要用单次 `gen_once`**，TTFT 占比大，同配置能漂 25.8 → 35.1。
@@ -66,7 +142,7 @@ split-K 顺带修了两个自测才发现的 bug：`_gemv_kernel` 没有 T 维�
 
 **上下文**：262144（261073 token 实测）单次 prefill 156.7 s 通过，输出正常；KV 池只占 1.21 GB（`fp8_e4m3`），**没有为了速度砍上下文**，也没有为了上下文砍槽位到不可用的程度。
 
-**定稿配置实测（2026-11-26，DSPARK 3/2 + `XTIER_DRAFT_SLOTS=16`）**
+**开草稿实测（DSPARK 3/2，定稿配置见上）**
 
 上表是 `DSPARK=0` 的裸 decode 基线；开草稿后口径变成"每步 3–4 token"的长回复，另立一档，不要和上面的 35.78 直接比：
 
@@ -75,54 +151,37 @@ split-K 顺带修了两个自测才发现的 bug：`_gemv_kernel` 没有 T 维�
 | 定稿 | **55.53 tok/s** | pre-E `02a8bc78` 库，MT=0，`DSPARK=3/2`，`DRAFT_SLOTS=16`，22 主槽 + elastic；见[报告](docs/reports/2026-11-26-ds41-avx2-w4a8-mt.md) |
 | 同配置当日复测 | 52.5 tok/s | 与定稿差约 5%，见下方"未追平项" |
 
-定稿的几条硬约束（缺一就掉档）：
+**nospec（DSPARK=0）对照**：`LH=0` + base26 + RSV2.5 + 32 线程，10 gen + 10 code × 512 tok 取末 5 中位（2026-11-25）。这是**开草稿是否值得**的判据：
 
-- `XTIER_DRAFT_SLOTS=16`：不设时默认 `-1`（每个专家都驻留 GPU），drafter 0.66 → 3.61 GiB，6.6K prefill 直接 OOM；钉 16 后恢复 separate residency group。
-- `DSPARK_DRAFT=3` / `DSPARK_BLOCK=2`：脚本默认是 6/5，退回会让 drafter 涨到 3.61 GiB、接受长度 0.50 → 0.39、general 40.8 → 29.5。
-- `XTIER_W4A8_MT=0`：11-26 同条件 A/B 与 MT=2 打平（code 52.46 vs 52.49），此前 `+2.5` 的收益是 DSPARK 落到 6/5 兜底造成的假象，最终保持 0。
-- `XTIER_CACHE_ELASTIC_RESERVE_GIB=2.5`：1.2 会 16K prefill OOM，3.4 掉槽；22 槽 + 2.5 GiB 预留时 hit 0.48–0.51、正常 +7/+9 槽。
-- CPU 侧 `XTIER_THREADS=32` + `CUDA_VISIBLE_DEVICES=0,1`；**3060 已拆离**，不要按三卡配。
+| 指标 | nospec LH=0 | s3 生产 LH=0 | 差 |
+|---|---|---|---|
+| gen tok/s | **40.00**（38.37–40.07） | **41.88** | −4.7% |
+| code tok/s | **39.94**（39.67–40.16） | **53.99** | **−26%** |
+| accept gen / code | — | 2.02 / 2.62 | — |
+| hit | 0.577–0.618 | 0.50–0.52 | +0.08 |
+| distinct 专家/层 | 6.0 | 12.6 | −52% |
+| CPU µs/层 | 261–310 | 604 | −52% |
+| 弹性槽 | +8（34） | +5（31） | +3 |
+| TTFT gen/code | 1.60 / 0.96 s | 1.60 / 0.96 s | 同 |
+
+**结论：DSpark 全面胜出**（gen +4.7%、code +35%）。此前"nospec 39.70 > s3 33.38"是 `XTIER_LANDED_HOST=1` 的假象——LH=1 每步固定 6.2 ms，s3 每 token 摊到 1/2 步数被压 8 t/s，nospec 只压 ~1 t/s；LH=0 后 nospec 仍 40.0，s3 从 33.4 → 41.88。每 token 成本 nospec 25.0 ms vs s3 23.8 ms：nospec 省 CPU、hit 更高，但每 token 要把 13 层远程专家完整走一遍，s3 一次 verify 出 2 个 token 把它摊薄了。
+
+**并发（2026-11-25，base26 + RSV2.5 + LH=0，s3 草稿）**：`concur2.py` 非流式 + `usage.completion_tokens` 计数——`concbench.py` 按 SSE 行数计 token，DSpark 一步多 token 合并成一行会把聚合低估约 2×，不能报绝对值。prompt ≈700 tok，每请求 256 tok，3 轮：
+
+| 并发 | 聚合（含 prefill） | 单请求 | 纯 decode 聚合 |
+|---|---|---|---|
+| 1 | **33.16**（29.57–35.07） | 33.16 | ≈ 45.7 |
+| 2 | **48.13**（44.38–49.50） | **24.07**（22.19–24.75） | **≈ 71.7** |
+| 4 | — | — | 稳态聚合 ~35、单请求 ~8.7 |
+
+- 2 并发扩展 **1.45×**（含 prefill）/ **~1.6×**（纯 decode），不是 2×——两路共享专家带宽与 CPU 兜底。TTFT 3.15–3.20 s（prefill 串行）拖低端到端数字。
+- 并发期 elastic 把 5 个额外槽**全释放**（`+0 of +26`）给 342-token forward 让 KV，hit 0.50→0.477、CPU 涨到 740–805 µs/层，这是单请求 33→24 的直接原因，不是算力不够。
+- **4 路即饱和**：MR=8 下扫 4/6/8 稳态聚合 35/45/44，单请求 8.7/7.4/5.4——再往上只摊薄槽位、拉低 hit。生产维持 `MAX_REQUESTS=2`。
+- 同组还测了 verify 宽度：`m=6`（s6）gen 32.12 vs `m=3`（s3）41.88（**−23%**），步时 48→92 ms、distinct 12.6→21.3、CPU 604→1150–1440 µs/层。多验 3 行只多换 19% accept，却付 92% 步时——**m=3 是当前槽位下的最优点**。
+
+> 口径提醒：以上 nospec / 并发数字是 **11-25 base26** 配置，定稿 55.53 是 **11-26 base22 + `DRAFT_SLOTS=16`**，两者槽位与驻留策略不同，**不要横向相减**。原始记录见服务器 `~/sglang-1123/NOSPEC-LH0-AND-CONC2.md`。
 
 **未追平项**：同配置复测 code 52.5 与定稿 55.53 差约 5%。已排除：库版本（pre-E `02a8bc78` 即定稿库）、MT（A/B 打平）、逐层 CPU 耗时、distinct experts、GPU 时钟/温度、NUMA、PCIe。E4M3/MXFP8（路径 E）只优化 ALU/shuffle uop、不减 DRAM 权重读取，microbench 2.8× 但端到端 0，且 454a 库有复读与 `Invalid route`，生产已回退——真实瓶颈是 CPU DRAM 带宽/缓存命中，不是算力，E 路径不建议再投入。
-
-## 生产配置
-
-`configs/ds41-avx2-nps4-3090-tp2/run-ds41.sh`，默认值就是上表那条 35.78 的定档：
-
-- **槽位**：26 主槽 + elastic（reserve 2.5 GiB，可长到 32 槽）。每槽 0.35 GiB/层，主槽边际效率 14.9 ms/GiB
-- **显存瘦身**：`SGLANG_DSV4_SWA_CHUNKS_IN_FLIGHT=1.2`（SWA 池 35840 → 22784 token）、`SGLANG_TORCH_SCORE_BUDGET_MIB=256`（indexer score chunk 1024 → 256 MiB，能把崩溃栈从 `scoring.py` 移走，存活 prefill 6.2K → 15.5K token）
-- **CPU 引擎**：`XTIER_THREADS=60`（4 NUMA node × 15 worker + 1 空闲核给 dispatcher）、`XTIER_SPIN_COUNT=1048576`（只作用于 decode；prefill 另走 2048）
-- **chunked prefill 必须 16384**，降到 4096 是 732 vs 1664 tok/s 的纯亏
-
-**踩过的坑**：启动时 cwd 必须在仓库父目录，不能在 `sglang-1030/` 这一层 —— 该层的 `xtier/` 没有 `__init__.py`，`import xtier` 会命中它变成 namespace package，插件静默加载失败，然后 Engram 走原生 GPU 路径、单层申请 45.78 GiB 直接 OOM。自查：`grep -c "Failed to load plugin"` 必须为 0，`grep -c "Engram layer.*on NVMe"` 应该是 4（2 层 × 2 rank）。
-
-## 启动后资源占用（本机实测）
-
-`nvidia-smi` / `free -h` / `ps` 在 `DeepSeek-V4.1-Flash-1017` + TP2 + 256K 满配上下文、有请求负载时的读数（2026-11-28）：
-
-**显存**（每卡 24576 MiB）
-
-| | GPU 0 | GPU 1 |
-|---|---|---|
-| 已用 | **21383 MiB** | **21259 MiB** |
-| 空闲 | 2741 MiB | 2866 MiB |
-| 其中 scheduler 进程 | TP0 20538 MiB | TP1 20956 MiB |
-| 利用率 / 温度 | 71% / 74 °C | 65% / 68 °C |
-
-两张卡占用接近但不等，差约 124 MiB 来自各 rank 的 per-rank 驻留表与 NCCL buffer。剩余约 2.7 GiB 是给 Triton kernel / CUDA graph 的余量，别再往上加槽位。显存大项：26 个主专家槽 × 0.35 GiB/层 ≈ 9.1 GiB、drafter 常驻（`DRAFT_SLOTS=16`）约 0.66 GiB、KV 池 1.21 GiB（`fp8_e4m3`，按 197 万 token 预留）、SWA/indexer 工作区。
-
-**内存**（512 GB DDR4-2400，`free -h` 显示 503 GiB）
-
-| | 读数 | 说明 |
-|---|---|---|
-| used | **375 GiB** | 两个 `sglang::scheduler` 各 RSS ≈ 181 GiB（占大头） |
-| free / buff/cache | 50 GiB / 83 GiB | |
-| available | **128 GiB** | 系统还可再分配 |
-| swap | 8.0 GiB（几乎未用） | |
-
-scheduler 的 VSZ 各约 799 GiB、RSS 各约 181 GiB，差额主要是 Engram 嵌入表的 NVMe `mmap`（`XTIER_ENGRAM_ROWS=nvme`，把约 190 GB 行表放到 NVMe、只映射不实驻）与预注册的锁页缓冲——**RSS 不是实际独占物理内存**，两进程共享映射页。真正的主机内存瓶颈是 CPU 侧专家权重常驻，而 KV 与 Engram 已分别走显存/NVMe。
-
-> 口径提醒：这些数字是负载中采样，会随槽位命中、并发与 prefill 块大小浮动；`mem_fraction_static=0.90` 决定显存余量，别把剩余 2.7 GiB 当成可安全挤占的空间。
 
 ## 边界
 
