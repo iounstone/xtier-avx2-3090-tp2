@@ -1,24 +1,24 @@
 # xtier-avx2-3090-tp2
 
-[XTier](https://github.com/a775828b-dot/xtier) 的个人 fork —— 把"**消费级 Ampere 双卡 + 纯 PCIe 无 NVLink + Zen2 无 AVX-512**"这一档跑通，并把这条路上必须改的东西整理成可以直接往上提交的补丁。
+[XTier](https://github.com/a775828b-dot/xtier) 的个人 fork —— 把"**消费级 Ampere 双卡（有 NVLink 但非必需）+ Zen2 无 AVX-512**"这一档跑通，并把这条路上必须改的东西整理成可以直接往上提交的补丁。
 
-主线支持的是 SM120（RTX 50 系 / 专业卡）和 AVX-512 服务器 CPU。30 系卡既没有硬件 FP8 转换，也没有 P2P；双路 EPYC 7532 是 Zen2，只有 AVX2。这个 fork 就是补这几处的缺口：**5 个分支，2 个阻塞启动的修复、2 个 decode 加速、1 个本机生产配置。**
+主线支持的是 SM120（RTX 50 系 / 专业卡）和 AVX-512 服务器 CPU。30 系卡没有硬件 FP8 转换；双路 EPYC 7532 是 Zen2，只有 AVX2。这个 fork 就是补这几处的缺口：**5 个分支，2 个阻塞启动的修复、2 个 decode 加速、1 个本机生产配置。**
 
 ## 硬件
 
 | | |
 |---|---|
 | GPU | 2 × RTX 3090 24 GB（GA102，SM86，82 SM，936 GB/s） |
-| 卡间 | **纯 PCIe，无 NVLink / 无 P2P**，`nvidia-smi topo -m` 显示 `SYS` |
+| 卡间 | **NVLink（NV4，4 条链路各 14.062 GB/s）**，`nvidia-smi topo -m` 显示 `NV4`；**非必需** —— 本 fork 的路径不依赖 NVLink / P2P，纯 PCIe（`SYS`）也能跑 |
 | CPU | 2 × EPYC 7532（Zen2，32C/64T ×2 = **128 线程**），**无 AVX-512 / 无 VNNI，只有 AVX2** |
-| 内存 | 251 GiB DDR4，NPS4，4 个 NUMA node |
+| 内存 | **512 GB DDR4-2400**（`free -h` 显示 503 GiB），NPS4，4 个 NUMA node |
 | 模型 | DeepSeek-V4.1-Flash-1017，`--tp-size 2`，`context_length = max_total_tokens = 262144`，`max_running_requests=1` |
 | 存储 | Engram 嵌入表行放 NVMe（`XTIER_ENGRAM_ROWS=nvme`），换 ~190 GB 主机内存，prefill −25% |
 
 三个约束决定了这一档的所有取舍：
 
 1. **48 GB 显存装不下 720 专家 × 40 层**（约 260 GB 权重）→ 必须走 CPU/GPU 分层 MoE，专家常驻内存、按热度换进显存槽位。每槽 0.35 GiB/层，26 个主槽就吃掉 9.1 GiB，还要给 262144 token 的 KV 池（1.21 GB）和满配 prefill 工作区留位置。
-2. **没有 P2P**→ TP=2 的 all-reduce 走 NCCL 时每步 83 次代理调用、67.4 µs/次。这是改开关解决不了的，必须换成 PCIe-IPC all-reduce（见下）。
+2. **不依赖 P2P / NVLink**→ 即便机器有 NVLink，TP=2 的 all-reduce 走 NCCL 时仍每步 83 次代理调用、67.4 µs/次。换成 PCIe-IPC all-reduce 后 p50 降到 2.9 µs/次（见下）；这条路径纯 PCIe（`SYS`）同样成立，NVLink 有无都不影响。
 3. **没有 AVX-512**→ CPU 专家内核只能用 `XTIER_ISA=avx2`。Zen2 每 socket 的双通道带宽吃不满，CPU 侧一步要 436 µs × 40 层 ≈ 17.4 ms，是 decode 的主要矛盾。
 
 ## 与主线的差异
