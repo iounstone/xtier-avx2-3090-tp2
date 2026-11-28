@@ -2,7 +2,7 @@
 
 [XTier](https://github.com/a775828b-dot/xtier) 的个人 fork —— 把"**消费级 Ampere 双卡（有 NVLink 但非必需）+ Zen2 无 AVX-512**"这一档跑通，并把这条路上必须改的东西整理成可以直接往上提交的补丁。
 
-主线支持的是 SM120（RTX 50 系 / 专业卡）和 AVX-512 服务器 CPU。30 系卡没有硬件 FP8 转换；双路 EPYC 7532 是 Zen2，只有 AVX2。这个 fork 就是补这几处的缺口：**5 个分支，2 个阻塞启动的修复、2 个 decode 加速、1 个本机生产配置。**
+主线支持的是 SM120（RTX 50 系 / 专业卡）和 AVX-512 服务器 CPU。30 系卡没有硬件 FP8 转换；双路 EPYC 7532 是 Zen2，只有 AVX2。这个 fork 就是补这几处的缺口：**所有补丁已合并进 `main`（相对上游 `ahead 18 / behind 0`，17 文件 +1924/−77），`main` 开箱即用，无需 checkout 任何分支。** 早期按功能拆的 5 个分支仍保留（见[分支](#分支)），仅作逐块 upstream PR 用。
 
 ## 硬件
 
@@ -23,19 +23,23 @@
 
 ## 与主线的差异
 
-5 个分支全部重基于上游最新 `main`（`behind=0`），`tools/repo_check.py` 零 findings。
+`main` = 上游 `v0.1.13` + 本 fork 全部本地补丁，**`ahead 18 / behind 0`，17 文件 +1924/−77**，`tools/repo_check.py` 零 findings。下表按功能块列出 `main` 相对上游 `upstream/main` 的全部改动；早期按功能拆的 5 个分支（见[分支](#分支)）内容均已包含在这里，分支本身保留只为逐块提 PR。
 
-| 分支 | 类型 | 规模 | 做了什么 |
+| 功能块 | 类型 | 规模 | 做了什么 |
 |---|---|---|---|
-| `fix/marlin-mxfp4-format` | **阻塞启动** | 1 文件 +5 | 30 系上 SGLang 对 MXFP4 专家选 `marlin`，format 表里没有 `Mxfp4MarlinMoEMethod` 这一条 → 模型起不来就报 `no CPU engine format for the MoE method`。补 `Fp8Fp4Experts` 映射（打包的 E2M1 权重 + UE8M0 scale，名字与 Fp8MoEMethod 相同） |
-| `fix/flashmla-hook-and-engram-peer` | 修复 | 1 文件 +25/−1 | FlashMLA 已搬出 sgl-kernel，改在 `sglang.kernels.ops.attention.flash_mla_interface` 后面，`DeepseekV4AttnBackend.__init__` 用 `functools.partial` 绑它；只 hook 旧的 `sgl_kernel.flash_mla` 会让 sparse-MLA 的 SM86 kernel 白装。注册加了存在性探测：`register()` 不解析目标，失败发生在 `apply_hooks()`，每个不存在的目标每次启动每 rank 留一条带 traceback 的 error（本机实测 **322 条**） |
-| `perf/wo-a-fast-e4m3` | decode 加速 | 3 文件 +101/−5 | 用整数位运算重写 e4m3 解码（`_e4m3_fast`），并推广到 `tl.dot` / `einsum` 两条路径。穷举 256 个 E4M3 码逐位比对：**255 个完全相同**，唯一差异是 `0xFF` 那个 NaN 的符号位（`0x7fc00000` vs `0xffc00000`，两者都是 NaN）。附 `tests/wo_a_e4m3_fast_check.py` |
-| `perf/wo-a-splitk-gemv` | decode 加速 | 4 文件 +324/−5 | decode T=1 时 wo_a 退化成 GEMV，`tl.dot` 的网格受 **CTA 数量**而非算力限制。改成 `(BLOCK_R, group, split)` 三维网格沿 D 切分累加到 FP32 scratch，`split = max(1, min(8, ceil(4*SM/ctas)))`，只在 `T == 1` 且网格 < 3×SM 时启用（prefill 不受影响）。附 `tests/wo_a_splitk_check.py` |
-| `config/ds41-avx2-nps4-3090-tp2` | 配置 | 3 文件 +177 | 本机生产配置，见下 |
+| CPU W4A8 内核族 | decode 加速 | `engine.cpp` +256 / `w4a8_kernels.h` +424 | int8 激活 × mxfp4 权重的 AVX2 `vpshufb/vpmaddubsw/vpmaddwd` 在线解包内核，含多 token 版 `XTIER_W4A8_MT=0/1/2`（补 DSpark 下 2–4 token 走不到 int8 的缺口）。生产 `MT=0`：同条件 A/B 与 `MT=2` 打平 |
+| `marlin` 格式映射 | **阻塞启动** | 1 文件 +5 | 30 系上 SGLang 对 MXFP4 专家选 `marlin`，format 表缺 `Mxfp4MarlinMoEMethod` → 起不来报 `no CPU engine format for the MoE method`。补 `Fp8Fp4Experts` 映射（E2M1 权重 + UE8M0 scale，参数名同 Fp8MoEMethod） |
+| FlashMLA hook | 修复 | ~1 文件 +25/−1 | FlashMLA 搬出 sgl-kernel 后改 hook `sglang.kernels.ops.attention.flash_mla_interface.flash_mla_with_kvcache`；只 hook 旧 `sgl_kernel.flash_mla` 会让 sparse-MLA 的 SM86 kernel 白装。注册带存在性探测，失败发生在 `apply_hooks()` 并留 traceback（本机实测 **322 条**），不再静默 |
+| wo_a E4M3 查表 | decode 加速 | `wo_a.py` 等多处 | 整数位运算重写 e4m3 解码（`_e4m3_fast`），推广到 `tl.dot` / `einsum`。穷举 256 码逐位比对 **255 个相同**，唯一差异 `0xFF` NaN 符号位（两者都是 NaN）。附 `tests/wo_a_e4m3_fast_check.py` |
+| wo_a split-K GEMV | decode 加速 | `wo_a.py` +234（含上一行） | decode T=1 退化成 GEMV，`tl.dot` 网格受 **CTA 数量**而非算力限制。改 `(BLOCK_R, group, split)` 三维网格沿 D 切分累加 FP32 scratch，`split = max(1, min(8, ceil(4*SM/ctas)))`，仅 `T==1` 且网格 <3×SM 时启用（prefill 不变）。附 `tests/wo_a_splitk_check.py`。开关 `XTIER_DS_WO_A_SPLIT_K`（默认 1） |
+| cache/elastic | 稳定性 | `elastic.py` +154 | 三个热槽回不来的根因修复：CUDA graph 下 `after_decode` 失效、缓冲窗无时间衰减、无边界预测一刀切释放。生产 `RESERVE_GIB=2.5` + 22 槽，hit 0.48–0.51 |
+| cache/pool | 稳定性 | `pool.py` +337 | 驻留表按每卡专家数分组；`XTIER_DRAFT_SLOTS` 钉住 drafter 常驻专家数（不设时 `-1`=每专家都放 GPU，0.66→3.61 GiB 会 OOM）；sparse-MLA 按 decode 尺寸切分 head |
+| mailbox / tail | 修复 | `mailbox.cpp` +44 / `tail.py` +14 | 路由 trace 每次只写一条记录、`XTIER_UPLOAD_LAYER0_LAST` 首层最后上传；PCIe 上只传 hidden/routing/output（约 30 KB/往返），**权重不走 PCIe**，铜版图无搬运开销 |
+| 生产配置 | 配置 | `configs/ds41-avx2-nps4-3090-tp2/` +173 / env +29 | 本机 `run-ds41.sh`，`main` 上开箱即用。全部关键开关固化，见下 |
 
-split-K 那个分支顺手修了两个自己跑测试才发现的 bug：`_gemv_kernel` 没有 T 维而 dispatch 写了 `T <= 2`（T=2 时只有第 0 行正确，其余是 `torch.empty` 残留）；`_scratch_f32` 按 `numel` 而非 `shape` 做 key（同元素数的不同形状会串用对方 stride）。前者本机日志里**从未出现 T=2**（只有 T=1/6/7），所以历史跑分没错，但并发 2 请求就会踩。
+split-K 顺带修了两个自测才发现的 bug：`_gemv_kernel` 没有 T 维而 dispatch 写了 `T <= 2`（T=2 时只有第 0 行正确，其余是 `torch.empty` 残留）；`_scratch_f32` 按 `numel` 而非 `shape` 做 key（同元素数的不同形状串用 stride）。前者本机日志**从未出现 T=2**（只有 1/6/7），历史跑分没错，但并发 2 请求就会踩。
 
-还没有提上去、只在本地的一处：`_convert` 里 `w.shape == (sn*BLOCK, sk*BLOCK)` 在 TP>1 下永不成立，导致 wo_a 永不进 FP8、白留 BF16。
+仍未合入上游的一处：`_convert` 里 `w.shape == (sn*BLOCK, sk*BLOCK)` 在 TP>1 下永不成立，导致 wo_a 不进 FP8、白留 BF16。
 
 ## 速度
 
@@ -92,6 +96,34 @@ split-K 那个分支顺手修了两个自己跑测试才发现的 bug：`_gemv_k
 
 **踩过的坑**：启动时 cwd 必须在仓库父目录，不能在 `sglang-1030/` 这一层 —— 该层的 `xtier/` 没有 `__init__.py`，`import xtier` 会命中它变成 namespace package，插件静默加载失败，然后 Engram 走原生 GPU 路径、单层申请 45.78 GiB 直接 OOM。自查：`grep -c "Failed to load plugin"` 必须为 0，`grep -c "Engram layer.*on NVMe"` 应该是 4（2 层 × 2 rank）。
 
+## 启动后资源占用（本机实测）
+
+`nvidia-smi` / `free -h` / `ps` 在 `DeepSeek-V4.1-Flash-1017` + TP2 + 256K 满配上下文、有请求负载时的读数（2026-11-28）：
+
+**显存**（每卡 24576 MiB）
+
+| | GPU 0 | GPU 1 |
+|---|---|---|
+| 已用 | **21383 MiB** | **21259 MiB** |
+| 空闲 | 2741 MiB | 2866 MiB |
+| 其中 scheduler 进程 | TP0 20538 MiB | TP1 20956 MiB |
+| 利用率 / 温度 | 71% / 74 °C | 65% / 68 °C |
+
+两张卡占用接近但不等，差约 124 MiB 来自各 rank 的 per-rank 驻留表与 NCCL buffer。剩余约 2.7 GiB 是给 Triton kernel / CUDA graph 的余量，别再往上加槽位。显存大项：26 个主专家槽 × 0.35 GiB/层 ≈ 9.1 GiB、drafter 常驻（`DRAFT_SLOTS=16`）约 0.66 GiB、KV 池 1.21 GiB（`fp8_e4m3`，按 197 万 token 预留）、SWA/indexer 工作区。
+
+**内存**（512 GB DDR4-2400，`free -h` 显示 503 GiB）
+
+| | 读数 | 说明 |
+|---|---|---|
+| used | **375 GiB** | 两个 `sglang::scheduler` 各 RSS ≈ 181 GiB（占大头） |
+| free / buff/cache | 50 GiB / 83 GiB | |
+| available | **128 GiB** | 系统还可再分配 |
+| swap | 8.0 GiB（几乎未用） | |
+
+scheduler 的 VSZ 各约 799 GiB、RSS 各约 181 GiB，差额主要是 Engram 嵌入表的 NVMe `mmap`（`XTIER_ENGRAM_ROWS=nvme`，把约 190 GB 行表放到 NVMe、只映射不实驻）与预注册的锁页缓冲——**RSS 不是实际独占物理内存**，两进程共享映射页。真正的主机内存瓶颈是 CPU 侧专家权重常驻，而 KV 与 Engram 已分别走显存/NVMe。
+
+> 口径提醒：这些数字是负载中采样，会随槽位命中、并发与 prefill 块大小浮动；`mem_fraction_static=0.90` 决定显存余量，别把剩余 2.7 GiB 当成可安全挤占的空间。
+
 ## 边界
 
 - **只在 3090 / SM86 上验证过**。SM89+ 有硬件 FP8 转换，应保留 `arch.e4m3_f32`，不要用 `_e4m3_fast`。
@@ -111,19 +143,23 @@ cd ..   # cwd 铁律，见上
 bash xtier/configs/ds41-avx2-nps4-3090-tp2/run-ds41.sh
 ```
 
-配置在分支 `config/ds41-avx2-nps4-3090-tp2` 上，合入上游前需先 checkout 该分支；脚本里每个路径都可以用环境变量覆盖。
+配置已合入 `main`，clone 后直接可用；脚本里每个路径都可以用环境变量覆盖。（早期它只在 `config/ds41-avx2-nps4-3090-tp2` 分支上，现已并入 `main`。）
 
 ## 分支
+
+早期按功能拆的 5 个分支，**内容已全部合并进 `main`**；保留它们只为将来逐块向 upstream 提 PR。`main` 开箱即用，日常使用不需要 checkout 分支。
 
 ```
 fix/marlin-mxfp4-format            1 文件  +5      阻塞 SM86 启动
 fix/flashmla-hook-and-engram-peer  1 文件  +25/−1  入口搬家 + 去掉 322 条 traceback
 perf/wo-a-fast-e4m3                3 文件  +101/−5 位运算解码，逐位等价
 perf/wo-a-splitk-gemv              4 文件  +324/−5 叠在 perf/wo-a-fast-e4m3 上
-config/ds41-avx2-nps4-3090-tp2     3 文件  +177    本机生产配置
+config/ds41-avx2-nps4-3090-tp2     3 文件  +177    本机生产配置（已并入 main）
 ```
 
-上游：<https://github.com/a775828b-dot/xtier>。每个分支都重基于当天的最新 `main`，`python tools/repo_check.py` → `0 findings`。
+> 注意：这些分支是按更早的 v0.1.10 基线拆的，提交 SHA 与 `main` 上的等价改动不同；以 `main` 为准。
+
+上游：<https://github.com/a775828b-dot/xtier>。`main` 相对上游 `ahead 18 / behind 0`（基于 v0.1.13），`python tools/repo_check.py` → `0 findings`。
 
 ---
 
