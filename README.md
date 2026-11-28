@@ -62,6 +62,25 @@ split-K 那个分支顺手修了两个自己跑测试才发现的 bug：`_gemv_k
 
 **上下文**：262144（261073 token 实测）单次 prefill 156.7 s 通过，输出正常；KV 池只占 1.21 GB（`fp8_e4m3`），**没有为了速度砍上下文**，也没有为了上下文砍槽位到不可用的程度。
 
+**定稿配置实测（2026-11-26，DSPARK 3/2 + `XTIER_DRAFT_SLOTS=16`）**
+
+上表是 `DSPARK=0` 的裸 decode 基线；开草稿后口径变成"每步 3–4 token"的长回复，另立一档，不要和上面的 35.78 直接比：
+
+| 档位 | code decode | 备注 |
+|---|---|---|
+| 定稿 | **55.53 tok/s** | pre-E `02a8bc78` 库，MT=0，`DSPARK=3/2`，`DRAFT_SLOTS=16`，22 主槽 + elastic；见[报告](docs/reports/2026-11-26-ds41-avx2-w4a8-mt.md) |
+| 同配置当日复测 | 52.5 tok/s | 与定稿差约 5%，见下方"未追平项" |
+
+定稿的几条硬约束（缺一就掉档）：
+
+- `XTIER_DRAFT_SLOTS=16`：不设时默认 `-1`（每个专家都驻留 GPU），drafter 0.66 → 3.61 GiB，6.6K prefill 直接 OOM；钉 16 后恢复 separate residency group。
+- `DSPARK_DRAFT=3` / `DSPARK_BLOCK=2`：脚本默认是 6/5，退回会让 drafter 涨到 3.61 GiB、接受长度 0.50 → 0.39、general 40.8 → 29.5。
+- `XTIER_W4A8_MT=0`：11-26 同条件 A/B 与 MT=2 打平（code 52.46 vs 52.49），此前 `+2.5` 的收益是 DSPARK 落到 6/5 兜底造成的假象，最终保持 0。
+- `XTIER_CACHE_ELASTIC_RESERVE_GIB=2.5`：1.2 会 16K prefill OOM，3.4 掉槽；22 槽 + 2.5 GiB 预留时 hit 0.48–0.51、正常 +7/+9 槽。
+- CPU 侧 `XTIER_THREADS=32` + `CUDA_VISIBLE_DEVICES=0,1`；**3060 已拆离**，不要按三卡配。
+
+**未追平项**：同配置复测 code 52.5 与定稿 55.53 差约 5%。已排除：库版本（pre-E `02a8bc78` 即定稿库）、MT（A/B 打平）、逐层 CPU 耗时、distinct experts、GPU 时钟/温度、NUMA、PCIe。E4M3/MXFP8（路径 E）只优化 ALU/shuffle uop、不减 DRAM 权重读取，microbench 2.8× 但端到端 0，且 454a 库有复读与 `Invalid route`，生产已回退——真实瓶颈是 CPU DRAM 带宽/缓存命中，不是算力，E 路径不建议再投入。
+
 ## 生产配置
 
 `configs/ds41-avx2-nps4-3090-tp2/run-ds41.sh`，默认值就是上表那条 35.78 的定档：
